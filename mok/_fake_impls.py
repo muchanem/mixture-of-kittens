@@ -319,6 +319,15 @@ def _fwd_epilogue_fake(
     return y_shared.new_empty(y_shared.shape)
 
 
+@torch.library.register_fake("mok::fwd_epilogue_routed")
+def _fwd_epilogue_routed_fake(
+    combine_buffer: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    num_local_tokens = topk_weights.shape[0]
+    return combine_buffer.new_empty((num_local_tokens, combine_buffer.shape[1]))
+
+
 @torch.library.register_fake("mok::bwd_epilogue")
 def _bwd_epilogue_fake(
     d_x_shared: torch.Tensor,

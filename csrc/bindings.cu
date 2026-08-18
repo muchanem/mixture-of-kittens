@@ -79,6 +79,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("d_y_shared") = at::Tensor());
     m.def("fwd_epilogue", &utils::fwd_epilogue, "",
           pybind11::arg("y_shared"), pybind11::arg("combine_buffer"), pybind11::arg("topk_weights"));
+    m.def("fwd_epilogue_routed", &utils::fwd_epilogue_routed, "",
+          pybind11::arg("combine_buffer"), pybind11::arg("topk_weights"));
     m.def("bwd_epilogue", &utils::bwd_epilogue, "",
           pybind11::arg("d_x_shared"), pybind11::arg("d_x_routed_buffer"));
     m.def("levanter_mok_ffi_abi_version", []() { return levanter_mok_ffi_abi_version(); });

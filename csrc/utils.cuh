@@ -47,13 +47,17 @@ struct globals_fwd_epilogue {
     using activation_gl = gl<bf16, 1, 1, -1, -1, token_vec>;
     using weight_gl = gl<float, 1, 1, -1, -1>;
 
-    activation_gl y_shared;        // (num_local_tokens, H)
-    activation_gl combine_buffer;  // (num_local_tokens * topk, H)
+    activation_gl y_shared;        // (num_local_tokens, H); unused when has_shared == 0
+    activation_gl combine_buffer;  // (num_local_tokens * topk, R)
     weight_gl topk_weights;        // (num_local_tokens, topk)
-    activation_gl output;          // (num_local_tokens, H)
+    activation_gl output;          // (num_local_tokens, R)
+
+    // Whether to fold the shared experts in here. A latent projection leaves them wider than the
+    // routed combine, so they can only be added after the caller expands this result.
+    int has_shared;
 
     __host__ inline dim3 grid() const {
-        return dim3((y_shared.cols() + Nb - 1) / Nb, y_shared.rows() / TOKENS_PER_CTA);
+        return dim3((output.cols() + Nb - 1) / Nb, output.rows() / TOKENS_PER_CTA);
     }
     __host__ inline int dynamic_shared_memory() const {
         return TOKENS_PER_CTA * ((topk_weights.cols() + 1) * sizeof(token_vec) + topk_weights.cols() * sizeof(float)) + 1024;
@@ -66,7 +70,9 @@ static __device__ __forceinline__ void fwd_epilogue_kernel(const globals_fwd_epi
 
     const int tid = threadIdx.x;
     const int topk = g.topk_weights.cols();
-    const int num_tokens_per_stage = topk + 1;
+    const bool add_shared = g.has_shared != 0;
+    const int shared_slots = add_shared ? 1 : 0;
+    const int num_tokens_per_stage = topk + shared_slots;
     const int col_block_idx = blockIdx.x;
     const int first_token_idx = blockIdx.y * TOKENS_PER_CTA;
 
@@ -89,10 +95,12 @@ static __device__ __forceinline__ void fwd_epilogue_kernel(const globals_fwd_epi
     #pragma unroll
     for (int stage = 0; stage < TOKENS_PER_CTA; ++stage) {
         const int token_idx = first_token_idx + stage;
-        if (tid == 0)
+        if (add_shared && tid == 0)
             tma::load_async(token_vecs[stage * num_tokens_per_stage], g.y_shared, {token_idx, col_block_idx}, inputs_arrived[stage]);
         else if (tid < num_tokens_per_stage)
-            tma::load_async(token_vecs[stage * num_tokens_per_stage + tid], g.combine_buffer, {token_idx * topk + tid - 1, col_block_idx}, inputs_arrived[stage]);
+            tma::load_async(token_vecs[stage * num_tokens_per_stage + tid],
+                            g.combine_buffer, {token_idx * topk + tid - shared_slots, col_block_idx},
+                            inputs_arrived[stage]);
     }
 
     #pragma unroll
@@ -100,9 +108,13 @@ static __device__ __forceinline__ void fwd_epilogue_kernel(const globals_fwd_epi
         globals_fwd_epilogue::token_vec *stage_vecs = token_vecs + stage * num_tokens_per_stage;
         rv_fl<globals_fwd_epilogue::Nb / config_fwd_epilogue::NUM_WARPS> accumulator, term;
         wait(inputs_arrived[stage], 0);
-        compute_group::load(accumulator, stage_vecs[0]);
+        if (add_shared) {
+            compute_group::load(accumulator, stage_vecs[0]);
+        } else {
+            compute_group::zero(accumulator);
+        }
         for (int k = 0; k < topk; ++k) {
-            compute_group::load(term, stage_vecs[1 + k]);
+            compute_group::load(term, stage_vecs[shared_slots + k]);
             compute_group::mul(term, term, weights[stage * topk + k]);
             compute_group::add(accumulator, accumulator, term);
         }
@@ -117,13 +129,17 @@ static __host__ void fwd_epilogue_out(
     const at::Tensor &y_shared,
     const at::Tensor &combine_buffer,
     const at::Tensor &topk_weights,
-    const at::Tensor &output
+    const at::Tensor &output,
+    bool add_shared = true
 ) {
+    // `y_shared` is never read when it is not being added, so its layout only has to be valid.
+    const at::Tensor &shared_view = add_shared ? y_shared : output;
     globals_fwd_epilogue g {
-        .y_shared = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(y_shared),
+        .y_shared = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(shared_view),
         .combine_buffer = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(combine_buffer),
         .topk_weights = kittens::py::tensor_to_gl<globals_fwd_epilogue::weight_gl>(topk_weights),
-        .output = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(output)
+        .output = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(output),
+        .has_shared = add_shared ? 1 : 0
     };
     kittens::py::launch_kernel<config_fwd_epilogue, globals_fwd_epilogue, fwd_epilogue_kernel>(g);
 }
@@ -135,6 +151,18 @@ static __host__ at::Tensor fwd_epilogue(
 ) {
     at::Tensor output = at::empty_like(y_shared);
     fwd_epilogue_out(y_shared, combine_buffer, topk_weights, output);
+    return output;
+}
+
+// Weight-sum the routed rows alone, at the combine buffer's width. A latent projection makes the
+// shared experts wider than this, so they are added after the caller expands the result.
+static __host__ at::Tensor fwd_epilogue_routed(
+    const at::Tensor &combine_buffer,
+    const at::Tensor &topk_weights
+) {
+    const int64_t num_local_tokens = topk_weights.size(0);
+    at::Tensor output = at::empty({num_local_tokens, combine_buffer.size(1)}, combine_buffer.options());
+    fwd_epilogue_out(output, combine_buffer, topk_weights, output, /*add_shared=*/false);
     return output;
 }
 

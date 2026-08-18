@@ -1096,6 +1096,41 @@ def fwd_epilogue(
     return _C.fwd_epilogue(y_shared, combine_buffer, topk_weights)
 
 
+@torch.library.custom_op("mok::fwd_epilogue_routed", mutates_args=())
+def fwd_epilogue_routed(
+    combine_buffer: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Router-weights the routed expert outputs without folding in the shared experts.
+
+    Inputs:
+        combine_buffer: bfloat16 [num_local_tokens * topk, routed_size]
+        topk_weights:   float32 [num_local_tokens, topk]
+
+    Outputs:
+        output: bfloat16 [num_local_tokens, routed_size]
+
+    A latent projection leaves the shared experts wider than the routed combine, so they cannot be
+    added here; the caller expands this result first and adds them to that.
+    """
+    if topk_weights.ndim != 2:
+        raise ValueError("topk_weights must have shape (num_local_tokens, topk)")
+    num_local_tokens, topk = topk_weights.shape
+    if num_local_tokens < 512 or num_local_tokens % 256 != 0:
+        raise ValueError("num_local_tokens must be at least 512 and divisible by 256")
+    if not 0 < topk <= 255:
+        raise ValueError("topk must be in [1, 255]")
+    if combine_buffer.ndim != 2 or combine_buffer.shape[0] != num_local_tokens * topk:
+        raise ValueError("combine_buffer must have shape (num_local_tokens * topk, routed_size)")
+    routed_size = combine_buffer.shape[1]
+    if routed_size <= 0 or routed_size % 256 != 0:
+        raise ValueError("routed_size must be positive and divisible by 256")
+    if combine_buffer.device != topk_weights.device:
+        raise ValueError("all tensors must be on the same CUDA device")
+
+    return _C.fwd_epilogue_routed(combine_buffer, topk_weights)
+
+
 @torch.library.custom_op("mok::bwd_epilogue", mutates_args=())
 def bwd_epilogue(
     d_x_shared: torch.Tensor,

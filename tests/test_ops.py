@@ -15,6 +15,7 @@ from mok.ops import (
     dispatch_mlp_swiglu_combine_fwd_mxfp8,
     dispatch_mlp_swiglu_combine_fwd_bf16,
     fwd_epilogue,
+    fwd_epilogue_routed,
     mxfp8_quantize,
     schedule,
 )
@@ -28,6 +29,7 @@ from .utils import (
     run_bwd_epilogue_reference,
     run_forward_reference_bf16,
     run_fwd_epilogue_reference,
+    run_fwd_epilogue_routed_reference,
     run_mxfp8_quantize_reference,
     run_reference_bf16,
     run_schedule_reference,
@@ -1584,6 +1586,59 @@ def test_dispatch_mlp_swiglu_combine_bwd_bf16(
             pass
         else:
             raise AssertionError(f"{failure_name} should have failed")
+
+
+def test_fwd_epilogue_routed(context: tuple[int, int, torch.device]) -> None:
+    """The routed-only reduce, which is what a latent projection needs.
+
+    With a latent projection the shared experts are wider than the combine buffer, so they cannot
+    be folded in here. Reducing alone has to agree with the fused epilogue minus its shared term,
+    which is checked directly below by adding the shared term back.
+    """
+    rank, world_size, device = context
+    for shape in shapes(world_size):
+        shape_name, _, hidden_dim, _, topk, num_local_tokens = shape
+        generator = torch.Generator(device=device).manual_seed(4321 + rank)
+        y_shared = torch.randn(
+            num_local_tokens,
+            hidden_dim,
+            generator=generator,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        combine_buffer = torch.randn(
+            num_local_tokens * topk,
+            hidden_dim,
+            generator=generator,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        topk_weights = torch.softmax(
+            torch.randn(
+                num_local_tokens,
+                topk,
+                generator=generator,
+                device=device,
+            ),
+            dim=-1,
+        )
+        actual = fwd_epilogue_routed(combine_buffer, topk_weights)
+        reference = run_fwd_epilogue_routed_reference(combine_buffer, topk_weights)
+        check_correctness(
+            f"{shape_name}-routed-only",
+            reference,
+            actual,
+            BF16_TOLERANCE,
+            print_stats=rank == 0,
+        )
+        # Adding the shared term back has to reproduce the fused epilogue.
+        check_correctness(
+            f"{shape_name}-routed-plus-shared",
+            fwd_epilogue(y_shared, combine_buffer, topk_weights),
+            (actual.float() + y_shared.float()).to(torch.bfloat16),
+            BF16_TOLERANCE,
+            print_stats=rank == 0,
+        )
 
 
 def test_fwd_epilogue(context: tuple[int, int, torch.device]) -> None:

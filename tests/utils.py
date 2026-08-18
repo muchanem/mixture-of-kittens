@@ -288,6 +288,16 @@ def run_fwd_epilogue_reference(
     return (y_shared.float() + (routed.float() * topk_weights.unsqueeze(2)).sum(dim=1)).to(torch.bfloat16)
 
 
+def run_fwd_epilogue_routed_reference(
+    combine_buffer: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    num_local_tokens, topk = topk_weights.shape
+    routed_size = combine_buffer.shape[1]
+    routed = combine_buffer.view(num_local_tokens, topk, routed_size)
+    return (routed.float() * topk_weights.unsqueeze(2)).sum(dim=1).to(torch.bfloat16)
+
+
 def run_bwd_epilogue_reference(
     d_x_shared: torch.Tensor,
     d_x_routed_buffer: torch.Tensor,
