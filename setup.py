@@ -101,7 +101,11 @@ def check_nvcc(nvcc_name: str) -> str:
             f"NVCC is required, but {nvcc_name!r} was not found. "
             "Install the CUDA toolkit or ensure PATH does point to its bin directory."
         )
-    nvcc = str(Path(nvcc).resolve())
+    # Deliberately not resolved. NVCC locates cuda_runtime.h and the runtime libraries relative to
+    # its own path, and uv installs the CUDA wheels as symlinks into a per-wheel cache directory:
+    # following the link lands in the `nvidia-cuda-nvcc` wheel alone, whose `include` has no
+    # cuda_runtime.h and which ships no `lib` at all. The venv path is the merged toolkit.
+    nvcc = str(Path(nvcc))
 
     output = subprocess.check_output([nvcc, "--version"], text=True)
     match = re.search(r"release\s+(\d+)\.(\d+)", output)
@@ -127,12 +131,41 @@ def check_nvcc(nvcc_name: str) -> str:
 
 
 def cuda_library_flags(nvcc_name: str) -> str:
+    """Link flags for the CUDA runtime that ships beside NVCC.
+
+    An explicit ``MOK_CUDA_LIBDIRS`` wins. Otherwise this searches every plausible toolkit root:
+    ``CUDA_HOME``, NVCC's own parent, and NVCC's parent with symlinks resolved. The last two differ
+    under uv, which installs the toolkit wheels as symlinks into a shared cache holding only the
+    files that wheel provides -- ``nvidia-cuda-nvcc`` carries ``bin`` and ``include`` but no
+    ``lib``, so resolving the link walks away from the runtime and the link step fails with a
+    bare "cannot find -lcudart_static".
+    """
+    explicit = os.environ.get("MOK_CUDA_LIBDIRS")
+    if explicit:
+        return explicit
+
     nvcc = shutil.which(nvcc_name)
     if nvcc is None:
         raise RuntimeError(f"NVCC is required, but {nvcc_name!r} was not found.")
-    cuda_root = Path(nvcc).resolve().parent.parent
-    library_dirs = (cuda_root / "lib64", cuda_root / "lib")
-    return " ".join(f"-L{path}" for path in library_dirs if path.is_dir())
+    nvcc_path = Path(nvcc)
+    roots = [nvcc_path.parent.parent, nvcc_path.resolve().parent.parent]
+    cuda_home = os.environ.get("CUDA_HOME")
+    if cuda_home:
+        roots.insert(0, Path(cuda_home))
+
+    library_dirs: list[Path] = []
+    for root in roots:
+        for name in ("lib64", "lib"):
+            candidate = root / name
+            if candidate.is_dir() and candidate not in library_dirs:
+                library_dirs.append(candidate)
+    if not library_dirs:
+        searched = ", ".join(str(root) for root in roots)
+        raise RuntimeError(
+            "No CUDA library directory was found beside NVCC. Searched: "
+            f"{searched}. Set MOK_CUDA_LIBDIRS to override."
+        )
+    return " ".join(f"-L{path}" for path in library_dirs)
 
 
 def check_thunderkittens() -> None:
