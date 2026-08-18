@@ -20,17 +20,18 @@ See our [blog post](https://cursor.com/blog/mixture-of-kittens) for the methodol
 
 - NVIDIA Blackwell SM100 or SM103 GPUs (e.g., GB200 NVL72 or GB300 NVL72)
 - Python 3.12 or later
-- PyTorch 2.10 or later
-- CUDA toolkit 13.0 or later
+- PyTorch 2.11 built for CUDA 13.0 for the Levanter FFI adapter
+- CUDA toolkit 13.0
 
 ### PyTorch and CUDA
 
-The installed PyTorch build must target CUDA 13.0+, and its CUDA version must match the major and minor version of the system CUDA toolkit. MoK is built and tested against CUDA 13.0, but later versions should work as well.
+The installed PyTorch build and the system CUDA toolkit must both target CUDA 13.0 exactly. The
+Levanter adapter is built and tested against PyTorch 2.11+cu130 and JAX/JAXLIB 0.11.0.
 
-For example, to install PyTorch 2.10 built against CUDA 13.0:
+For example, to install PyTorch 2.11 built against CUDA 13.0:
 
 ```bash
-python -m pip install "torch==2.10.0+cu130" --index-url https://download.pytorch.org/whl/cu130
+python -m pip install "torch==2.11.0+cu130" --index-url https://download.pytorch.org/whl/cu130
 ```
 
 ### Installation
@@ -52,6 +53,16 @@ To build for SM100 instead, set the `MOK_ARCH` environment variable:
 ```bash
 MOK_ARCH=SM100 pip install . --no-build-isolation
 ```
+
+For Marin GB200 workers, build an immutable CPython 3.12 SM100 wheel in this exact environment:
+
+```bash
+MOK_ARCH=SM100 uv run --with build python -m build \
+  --wheel --no-isolation --skip-dependency-check
+```
+
+The resulting wheel includes the `levanter_mok_*` XLA FFI v1 handlers. Supply its accessible,
+credential-free URI to Marin's `experiments.grug.moe_hero_ep.launch_mok --mok-package` option.
 
 To verify the installation:
 

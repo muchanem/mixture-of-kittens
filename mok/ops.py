@@ -402,12 +402,12 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
         x_ptrs:                  list[int] [ep_size]
         combine_buffer:          bfloat16 [num_local_tokens * topk, hidden_size]
         combine_buffer_ptrs:     list[int] [ep_size]
-        w_shared_gate:           bfloat16 [intermediate_size, hidden_size]
-        w_routed_gate:           bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        w_shared_up:             bfloat16 [intermediate_size, hidden_size]
-        w_routed_up:             bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        w_shared_down:           bfloat16 [hidden_size, intermediate_size]
-        w_routed_down:           bfloat16 [num_local_experts, hidden_size, intermediate_size]
+        w_shared_gate:           bfloat16 [shared_intermediate_size, hidden_size]
+        w_routed_gate:           bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        w_shared_up:             bfloat16 [shared_intermediate_size, hidden_size]
+        w_routed_up:             bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        w_shared_down:           bfloat16 [hidden_size, shared_intermediate_size]
+        w_routed_down:           bfloat16 [num_local_experts, hidden_size, routed_intermediate_size]
         schedule_peer_rank:      int32 [schedule_capacity]
         schedule_peer_token_idx: int32 [schedule_capacity]
         num_tokens:              int32 [1]
@@ -419,12 +419,12 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
 
     Outputs:
         x_routed:      bfloat16 [macrobatch_size, hidden_size]
-        gate_shared:   bfloat16 [num_local_tokens, intermediate_size]
-        gate_routed:   bfloat16 [macrobatch_size, intermediate_size]
-        up_shared:     bfloat16 [num_local_tokens, intermediate_size]
-        up_routed:     bfloat16 [macrobatch_size, intermediate_size]
-        hidden_shared: bfloat16 [num_local_tokens, intermediate_size]
-        hidden_routed: bfloat16 [macrobatch_size, intermediate_size]
+        gate_shared:   bfloat16 [num_local_tokens, shared_intermediate_size]
+        gate_routed:   bfloat16 [macrobatch_size, routed_intermediate_size]
+        up_shared:     bfloat16 [num_local_tokens, shared_intermediate_size]
+        up_routed:     bfloat16 [macrobatch_size, routed_intermediate_size]
+        hidden_shared: bfloat16 [num_local_tokens, shared_intermediate_size]
+        hidden_routed: bfloat16 [macrobatch_size, routed_intermediate_size]
         y_shared:      bfloat16 [num_local_tokens, hidden_size]
         y_routed:      bfloat16 [macrobatch_size, hidden_size]
     """
@@ -436,13 +436,19 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
     if hidden_size <= 0 or hidden_size % 256 != 0:
         raise ValueError("hidden_size must be positive and divisible by 256")
     if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
-        raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
-    intermediate_size = w_shared_gate.shape[0]
-    if intermediate_size <= 0 or intermediate_size % 256 != 0:
-        raise ValueError("intermediate_size must be positive and divisible by 256")
+        raise ValueError("w_shared_gate must have shape (shared_intermediate_size, hidden_size)")
+    shared_intermediate_size = w_shared_gate.shape[0]
+    if shared_intermediate_size <= 0 or shared_intermediate_size % 256 != 0:
+        raise ValueError("shared_intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
-        raise ValueError("w_routed_gate must have shape (num_local_experts, intermediate_size, hidden_size)")
+        raise ValueError(
+            "w_routed_gate must have shape "
+            "(num_local_experts, routed_intermediate_size, hidden_size)"
+        )
     num_local_experts = w_routed_gate.shape[0]
+    routed_intermediate_size = w_routed_gate.shape[1]
+    if routed_intermediate_size <= 0 or routed_intermediate_size % 256 != 0:
+        raise ValueError("routed_intermediate_size must be positive and divisible by 256")
     if type(topk) is not int or not 0 < topk <= 255:
         raise ValueError("topk must be an integer in [1, 255]")
     if type(num_comm_sms) is not int or num_comm_sms <= 0 or num_comm_sms % 2 != 0:
@@ -468,12 +474,24 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
         raise ValueError("schedule_capacity must be divisible by 256")
     expected_shapes = (
         ("combine_buffer", combine_buffer, (num_local_tokens * topk, hidden_size)),
-        ("w_shared_gate", w_shared_gate, (intermediate_size, hidden_size)),
-        ("w_routed_gate", w_routed_gate, (num_local_experts, intermediate_size, hidden_size)),
-        ("w_shared_up", w_shared_up, (intermediate_size, hidden_size)),
-        ("w_routed_up", w_routed_up, (num_local_experts, intermediate_size, hidden_size)),
-        ("w_shared_down", w_shared_down, (hidden_size, intermediate_size)),
-        ("w_routed_down", w_routed_down, (num_local_experts, hidden_size, intermediate_size)),
+        ("w_shared_gate", w_shared_gate, (shared_intermediate_size, hidden_size)),
+        (
+            "w_routed_gate",
+            w_routed_gate,
+            (num_local_experts, routed_intermediate_size, hidden_size),
+        ),
+        ("w_shared_up", w_shared_up, (shared_intermediate_size, hidden_size)),
+        (
+            "w_routed_up",
+            w_routed_up,
+            (num_local_experts, routed_intermediate_size, hidden_size),
+        ),
+        ("w_shared_down", w_shared_down, (hidden_size, shared_intermediate_size)),
+        (
+            "w_routed_down",
+            w_routed_down,
+            (num_local_experts, hidden_size, routed_intermediate_size),
+        ),
         ("schedule_peer_token_idx", schedule_peer_token_idx, (schedule_capacity,)),
         ("num_tokens", num_tokens, (1,)),
         ("tokens_per_expert", tokens_per_expert, (num_local_experts,)),
@@ -860,19 +878,19 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
         router_weight_buffer_ptrs:     list[int] [ep_size]
         d_router_weight_buffer:        float32 [num_local_tokens, topk]
         d_router_weight_buffer_ptrs:   list[int] [ep_size]
-        w_shared_gate:                 bfloat16 [intermediate_size, hidden_size]
-        w_routed_gate:                 bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        w_shared_up:                   bfloat16 [intermediate_size, hidden_size]
-        w_routed_up:                   bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        w_shared_down:                 bfloat16 [hidden_size, intermediate_size]
-        w_routed_down:                 bfloat16 [num_local_experts, hidden_size, intermediate_size]
+        w_shared_gate:                 bfloat16 [shared_intermediate_size, hidden_size]
+        w_routed_gate:                 bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        w_shared_up:                   bfloat16 [shared_intermediate_size, hidden_size]
+        w_routed_up:                   bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        w_shared_down:                 bfloat16 [hidden_size, shared_intermediate_size]
+        w_routed_down:                 bfloat16 [num_local_experts, hidden_size, routed_intermediate_size]
         x_routed:                      bfloat16 [macrobatch_size, hidden_size]
-        gate_shared:                   bfloat16 [num_local_tokens, intermediate_size]
-        gate_routed:                   bfloat16 [macrobatch_size, intermediate_size]
-        up_shared:                     bfloat16 [num_local_tokens, intermediate_size]
-        up_routed:                     bfloat16 [macrobatch_size, intermediate_size]
-        hidden_shared:                 bfloat16 [num_local_tokens, intermediate_size]
-        hidden_routed:                 bfloat16 [macrobatch_size, intermediate_size]
+        gate_shared:                   bfloat16 [num_local_tokens, shared_intermediate_size]
+        gate_routed:                   bfloat16 [macrobatch_size, routed_intermediate_size]
+        up_shared:                     bfloat16 [num_local_tokens, shared_intermediate_size]
+        up_routed:                     bfloat16 [macrobatch_size, routed_intermediate_size]
+        hidden_shared:                 bfloat16 [num_local_tokens, shared_intermediate_size]
+        hidden_routed:                 bfloat16 [macrobatch_size, routed_intermediate_size]
         x:                             bfloat16 [num_local_tokens, hidden_size]
         x_ptrs:                        list[int] [ep_size]
         schedule_peer_rank:            int32 [schedule_capacity]
@@ -887,19 +905,19 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     Outputs:
         d_x_shared:      bfloat16 [num_local_tokens, hidden_size]
         d_x_routed:      bfloat16 [macrobatch_size, hidden_size]
-        d_gate_shared:   bfloat16 [num_local_tokens, intermediate_size]
-        d_gate_routed:   bfloat16 [macrobatch_size, intermediate_size]
-        d_up_shared:     bfloat16 [num_local_tokens, intermediate_size]
-        d_up_routed:     bfloat16 [macrobatch_size, intermediate_size]
-        d_hidden_shared: bfloat16 [num_local_tokens, intermediate_size]
-        d_hidden_routed: bfloat16 [macrobatch_size, intermediate_size]
+        d_gate_shared:   bfloat16 [num_local_tokens, shared_intermediate_size]
+        d_gate_routed:   bfloat16 [macrobatch_size, routed_intermediate_size]
+        d_up_shared:     bfloat16 [num_local_tokens, shared_intermediate_size]
+        d_up_routed:     bfloat16 [macrobatch_size, routed_intermediate_size]
+        d_hidden_shared: bfloat16 [num_local_tokens, shared_intermediate_size]
+        d_hidden_routed: bfloat16 [macrobatch_size, routed_intermediate_size]
         d_y_routed:      bfloat16 [macrobatch_size, hidden_size]
-        d_w_shared_gate: bfloat16 [intermediate_size, hidden_size]
-        d_w_routed_gate: bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        d_w_shared_up:   bfloat16 [intermediate_size, hidden_size]
-        d_w_routed_up:   bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        d_w_shared_down: bfloat16 [hidden_size, intermediate_size]
-        d_w_routed_down: bfloat16 [num_local_experts, hidden_size, intermediate_size]
+        d_w_shared_gate: bfloat16 [shared_intermediate_size, hidden_size]
+        d_w_routed_gate: bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        d_w_shared_up:   bfloat16 [shared_intermediate_size, hidden_size]
+        d_w_routed_up:   bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        d_w_shared_down: bfloat16 [hidden_size, shared_intermediate_size]
+        d_w_routed_down: bfloat16 [num_local_experts, hidden_size, routed_intermediate_size]
     """
     if x.ndim != 2:
         raise ValueError("x must have shape (num_local_tokens, hidden_size)")
@@ -909,13 +927,19 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     if hidden_size <= 0 or hidden_size % 256 != 0:
         raise ValueError("hidden_size must be positive and divisible by 256")
     if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
-        raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
-    intermediate_size = w_shared_gate.shape[0]
-    if intermediate_size <= 0 or intermediate_size % 256 != 0:
-        raise ValueError("intermediate_size must be positive and divisible by 256")
+        raise ValueError("w_shared_gate must have shape (shared_intermediate_size, hidden_size)")
+    shared_intermediate_size = w_shared_gate.shape[0]
+    if shared_intermediate_size <= 0 or shared_intermediate_size % 256 != 0:
+        raise ValueError("shared_intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
-        raise ValueError("w_routed_gate must have shape (num_local_experts, intermediate_size, hidden_size)")
+        raise ValueError(
+            "w_routed_gate must have shape "
+            "(num_local_experts, routed_intermediate_size, hidden_size)"
+        )
     num_local_experts = w_routed_gate.shape[0]
+    routed_intermediate_size = w_routed_gate.shape[1]
+    if routed_intermediate_size <= 0 or routed_intermediate_size % 256 != 0:
+        raise ValueError("routed_intermediate_size must be positive and divisible by 256")
     if type(topk) is not int or not 0 < topk <= 255:
         raise ValueError("topk must be an integer in [1, 255]")
     if type(num_comm_sms) is not int or num_comm_sms <= 0 or num_comm_sms % 2 != 0:
@@ -952,19 +976,31 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
         ("d_x_routed_buffer", d_x_routed_buffer, (num_local_tokens * topk, hidden_size)),
         ("router_weight_buffer", router_weight_buffer, (num_local_tokens, topk)),
         ("d_router_weight_buffer", d_router_weight_buffer, (num_local_tokens, topk)),
-        ("w_shared_gate", w_shared_gate, (intermediate_size, hidden_size)),
-        ("w_routed_gate", w_routed_gate, (num_local_experts, intermediate_size, hidden_size)),
-        ("w_shared_up", w_shared_up, (intermediate_size, hidden_size)),
-        ("w_routed_up", w_routed_up, (num_local_experts, intermediate_size, hidden_size)),
-        ("w_shared_down", w_shared_down, (hidden_size, intermediate_size)),
-        ("w_routed_down", w_routed_down, (num_local_experts, hidden_size, intermediate_size)),
+        ("w_shared_gate", w_shared_gate, (shared_intermediate_size, hidden_size)),
+        (
+            "w_routed_gate",
+            w_routed_gate,
+            (num_local_experts, routed_intermediate_size, hidden_size),
+        ),
+        ("w_shared_up", w_shared_up, (shared_intermediate_size, hidden_size)),
+        (
+            "w_routed_up",
+            w_routed_up,
+            (num_local_experts, routed_intermediate_size, hidden_size),
+        ),
+        ("w_shared_down", w_shared_down, (hidden_size, shared_intermediate_size)),
+        (
+            "w_routed_down",
+            w_routed_down,
+            (num_local_experts, hidden_size, routed_intermediate_size),
+        ),
         ("x_routed", x_routed, (macrobatch_size, hidden_size)),
-        ("gate_shared", gate_shared, (num_local_tokens, intermediate_size)),
-        ("gate_routed", gate_routed, (macrobatch_size, intermediate_size)),
-        ("up_shared", up_shared, (num_local_tokens, intermediate_size)),
-        ("up_routed", up_routed, (macrobatch_size, intermediate_size)),
-        ("hidden_shared", hidden_shared, (num_local_tokens, intermediate_size)),
-        ("hidden_routed", hidden_routed, (macrobatch_size, intermediate_size)),
+        ("gate_shared", gate_shared, (num_local_tokens, shared_intermediate_size)),
+        ("gate_routed", gate_routed, (macrobatch_size, routed_intermediate_size)),
+        ("up_shared", up_shared, (num_local_tokens, shared_intermediate_size)),
+        ("up_routed", up_routed, (macrobatch_size, routed_intermediate_size)),
+        ("hidden_shared", hidden_shared, (num_local_tokens, shared_intermediate_size)),
+        ("hidden_routed", hidden_routed, (macrobatch_size, routed_intermediate_size)),
         ("schedule_peer_token_idx", schedule_peer_token_idx, (schedule_capacity,)),
         ("num_tokens", num_tokens, (1,)),
         ("tokens_per_expert", tokens_per_expert, (num_local_experts,)),

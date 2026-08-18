@@ -38,6 +38,7 @@ def _run_e2e_case(
     name: str,
     hidden_size: int,
     intermediate_size: int,
+    shared_intermediate_size: int | None = None,
     num_local_experts: int,
     topk: int,
     config: functional.MoKConfig,
@@ -47,6 +48,8 @@ def _run_e2e_case(
     top_experts: torch.Tensor | None = None,
 ) -> None:
     rank, world_size, device = context
+    if shared_intermediate_size is None:
+        shared_intermediate_size = intermediate_size
     num_local_tokens = 512
     num_experts = num_local_experts * world_size
     generator = torch.Generator(device=device).manual_seed(seed + rank)
@@ -67,7 +70,7 @@ def _run_e2e_case(
     )
     w_shared_gate = (
         torch.randn(
-            intermediate_size,
+            shared_intermediate_size,
             hidden_size,
             generator=generator,
             device=device,
@@ -77,7 +80,7 @@ def _run_e2e_case(
     )
     w_shared_up = (
         torch.randn(
-            intermediate_size,
+            shared_intermediate_size,
             hidden_size,
             generator=generator,
             device=device,
@@ -88,12 +91,12 @@ def _run_e2e_case(
     w_shared_down = (
         torch.randn(
             hidden_size,
-            intermediate_size,
+            shared_intermediate_size,
             generator=generator,
             device=device,
             dtype=torch.bfloat16,
         )
-        * intermediate_size**-0.5
+        * shared_intermediate_size**-0.5
     )
     w_routed_gate = (
         torch.randn(
@@ -440,6 +443,30 @@ def test_e2e_fixed_first_topk_experts_default_capacity(
                 device=device,
                 dtype=torch.int64,
             ).expand(512, topk).contiguous(),
+        )
+    finally:
+        functional.clear_workspace_cache()
+
+
+def test_e2e_bf16_fused_shared_experts(
+    context: tuple[int, int, torch.device],
+) -> None:
+    functional.clear_workspace_cache()
+    try:
+        _run_e2e_case(
+            context,
+            name="bf16/fused-shared-experts",
+            hidden_size=256,
+            intermediate_size=256,
+            shared_intermediate_size=512,
+            num_local_experts=1,
+            topk=1,
+            config=functional.MoKConfig(
+                minibatch_size=256,
+                macrobatch_size=1024,
+                schedule_capacity_multiplier=1.5,
+            ),
+            precisions=("bf16",),
         )
     finally:
         functional.clear_workspace_cache()
@@ -940,6 +967,104 @@ def test_fake_tensor_metadata(
                 ((macrobatch_size, intermediate_size), torch.bfloat16),
                 ((num_local_tokens, hidden_size), torch.bfloat16),
                 ((macrobatch_size, hidden_size), torch.bfloat16),
+            ),
+        )
+
+        shared_intermediate_size = 2 * intermediate_size
+        wide_shared_gate = tensor(
+            (shared_intermediate_size, hidden_size),
+            torch.bfloat16,
+        )
+        wide_shared_up = tensor(
+            (shared_intermediate_size, hidden_size),
+            torch.bfloat16,
+        )
+        wide_shared_down = tensor(
+            (hidden_size, shared_intermediate_size),
+            torch.bfloat16,
+        )
+        wide_bf16_forward = ops.dispatch_mlp_swiglu_combine_fwd_bf16(
+            x,
+            pointers,
+            workspace.combine_buffer,
+            pointers,
+            wide_shared_gate,
+            routed_gate_bf16,
+            wide_shared_up,
+            routed_up_bf16,
+            wide_shared_down,
+            routed_down_bf16,
+            *schedule,
+            topk,
+            2,
+            macrobatch_size,
+            256,
+        )
+        _assert_metadata(
+            wide_bf16_forward,
+            (
+                ((macrobatch_size, hidden_size), torch.bfloat16),
+                ((num_local_tokens, shared_intermediate_size), torch.bfloat16),
+                ((macrobatch_size, intermediate_size), torch.bfloat16),
+                ((num_local_tokens, shared_intermediate_size), torch.bfloat16),
+                ((macrobatch_size, intermediate_size), torch.bfloat16),
+                ((num_local_tokens, shared_intermediate_size), torch.bfloat16),
+                ((macrobatch_size, intermediate_size), torch.bfloat16),
+                ((num_local_tokens, hidden_size), torch.bfloat16),
+                ((macrobatch_size, hidden_size), torch.bfloat16),
+            ),
+        )
+        wide_bf16_backward = ops.dispatch_mlp_swiglu_combine_bwd_bf16(
+            workspace.d_y_buffer,
+            pointers,
+            workspace.d_x_routed_buffer,
+            pointers,
+            workspace.router_weight_buffer,
+            pointers,
+            workspace.d_router_weight_buffer,
+            pointers,
+            wide_shared_gate,
+            routed_gate_bf16,
+            wide_shared_up,
+            routed_up_bf16,
+            wide_shared_down,
+            routed_down_bf16,
+            *wide_bf16_forward[:7],
+            x,
+            pointers,
+            *schedule,
+            topk,
+            2,
+            macrobatch_size,
+            256,
+        )
+        _assert_metadata(
+            wide_bf16_backward,
+            (
+                ((num_local_tokens, hidden_size), torch.bfloat16),
+                ((macrobatch_size, hidden_size), torch.bfloat16),
+                ((num_local_tokens, shared_intermediate_size), torch.bfloat16),
+                ((macrobatch_size, intermediate_size), torch.bfloat16),
+                ((num_local_tokens, shared_intermediate_size), torch.bfloat16),
+                ((macrobatch_size, intermediate_size), torch.bfloat16),
+                ((num_local_tokens, shared_intermediate_size), torch.bfloat16),
+                ((macrobatch_size, intermediate_size), torch.bfloat16),
+                ((macrobatch_size, hidden_size), torch.bfloat16),
+                ((shared_intermediate_size, hidden_size), torch.bfloat16),
+                (
+                    (num_local_experts, intermediate_size, hidden_size),
+                    torch.bfloat16,
+                ),
+                ((shared_intermediate_size, hidden_size), torch.bfloat16),
+                (
+                    (num_local_experts, intermediate_size, hidden_size),
+                    torch.bfloat16,
+                ),
+                ((hidden_size, shared_intermediate_size), torch.bfloat16),
+                (
+                    (num_local_experts, hidden_size, intermediate_size),
+                    torch.bfloat16,
+                ),
             ),
         )
         bf16_backward = ops.dispatch_mlp_swiglu_combine_bwd_bf16(

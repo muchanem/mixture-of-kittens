@@ -1740,6 +1740,22 @@ def test_bwd_epilogue(context: tuple[int, int, torch.device]) -> None:
         print_stats=rank == 0,
     )
 
+    # CUDA limits grid.y to 65,535. This shape exercises the flattened launch
+    # indexing required by Grug MoE's 65,536-token local batch.
+    boundary_tokens = 65_536
+    boundary_hidden_dim = 256
+    d_x_shared_boundary = torch.ones(
+        boundary_tokens, boundary_hidden_dim, device=device, dtype=torch.bfloat16
+    )
+    d_x_routed_boundary = torch.ones_like(d_x_shared_boundary)
+    actual_boundary = bwd_epilogue(d_x_shared_boundary, d_x_routed_boundary)
+    torch.testing.assert_close(
+        actual_boundary,
+        torch.full_like(actual_boundary, 2),
+        rtol=0,
+        atol=0,
+    )
+
     valid_kwargs = {
         "d_x_shared": d_x_shared,
         "d_x_routed_buffer": d_x_routed_buffer,

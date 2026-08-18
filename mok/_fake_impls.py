@@ -141,15 +141,16 @@ def _dispatch_mlp_swiglu_combine_fwd_bf16_fake(
     torch.Tensor, torch.Tensor,
 ]:
     num_local_tokens, hidden_size = x.shape
-    intermediate_size = w_shared_gate.shape[0]
+    shared_intermediate_size = w_shared_gate.shape[0]
+    routed_intermediate_size = w_routed_gate.shape[1]
     return (
         x.new_empty((macrobatch_size, hidden_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
-        x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
-        x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
-        x.new_empty((macrobatch_size, intermediate_size)),
+        x.new_empty((num_local_tokens, shared_intermediate_size)),
+        x.new_empty((macrobatch_size, routed_intermediate_size)),
+        x.new_empty((num_local_tokens, shared_intermediate_size)),
+        x.new_empty((macrobatch_size, routed_intermediate_size)),
+        x.new_empty((num_local_tokens, shared_intermediate_size)),
+        x.new_empty((macrobatch_size, routed_intermediate_size)),
         x.new_empty(x.shape),
         x.new_empty((macrobatch_size, hidden_size)),
     )
@@ -279,23 +280,24 @@ def _dispatch_mlp_swiglu_combine_bwd_bf16_fake(
 ]:
     num_local_tokens, hidden_size = x.shape
     num_local_experts = w_routed_gate.shape[0]
-    intermediate_size = w_shared_gate.shape[0]
+    shared_intermediate_size = w_shared_gate.shape[0]
+    routed_intermediate_size = w_routed_gate.shape[1]
     return (
         d_y_buffer.new_empty((num_local_tokens, hidden_size)),
         d_y_buffer.new_empty((macrobatch_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
-        d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
-        d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
-        d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
+        d_y_buffer.new_empty((num_local_tokens, shared_intermediate_size)),
+        d_y_buffer.new_empty((macrobatch_size, routed_intermediate_size)),
+        d_y_buffer.new_empty((num_local_tokens, shared_intermediate_size)),
+        d_y_buffer.new_empty((macrobatch_size, routed_intermediate_size)),
+        d_y_buffer.new_empty((num_local_tokens, shared_intermediate_size)),
+        d_y_buffer.new_empty((macrobatch_size, routed_intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, hidden_size)),
-        d_y_buffer.new_empty((intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_experts, intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_experts, intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((hidden_size, intermediate_size)),
-        d_y_buffer.new_empty((num_local_experts, hidden_size, intermediate_size)),
+        d_y_buffer.new_empty((shared_intermediate_size, hidden_size)),
+        d_y_buffer.new_empty((num_local_experts, routed_intermediate_size, hidden_size)),
+        d_y_buffer.new_empty((shared_intermediate_size, hidden_size)),
+        d_y_buffer.new_empty((num_local_experts, routed_intermediate_size, hidden_size)),
+        d_y_buffer.new_empty((hidden_size, shared_intermediate_size)),
+        d_y_buffer.new_empty((num_local_experts, hidden_size, routed_intermediate_size)),
     )
 
 

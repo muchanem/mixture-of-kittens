@@ -146,20 +146,17 @@ static __device__ __forceinline__ void schedule_kernel(const globals &G) {
     }
 }
 
-static __host__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> schedule(
+static __host__ void schedule_out(
     const at::Tensor &topk_all,
     const int num_local_experts,
-    const int schedule_capacity,
-    const int rank
+    const int rank,
+    const at::Tensor &schedule_peer_rank,
+    const at::Tensor &schedule_peer_token_idx,
+    const at::Tensor &num_tokens,
+    const at::Tensor &tokens_per_expert,
+    const at::Tensor &tokens_per_expert_and_peer
 ) {
     const int world_size = static_cast<int>(topk_all.size(0));
-
-    at::Tensor schedule_peer_rank = at::empty({schedule_capacity}, topk_all.options().dtype(at::kInt));
-    at::Tensor schedule_peer_token_idx = at::empty({schedule_capacity}, topk_all.options().dtype(at::kInt));
-    at::Tensor num_tokens = at::zeros({1}, topk_all.options().dtype(at::kInt));
-    at::Tensor tokens_per_expert = at::empty({num_local_experts}, topk_all.options().dtype(at::kInt));
-    at::Tensor tokens_per_expert_and_peer = at::zeros({num_local_experts * world_size}, topk_all.options().dtype(at::kInt));
-    schedule_peer_rank.fill_(-1);
 
     globals G {
         .topk = kittens::py::tensor_to_gl<globals::topk_gl>(topk_all),
@@ -178,6 +175,25 @@ static __host__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sched
         <<<num_local_experts, 1, 0, stream>>>(G);
     kittens::py::global_kernel<config, globals, scheduler::schedule_kernel>
         <<<num_local_experts * world_size, config::NUM_THREADS, world_size * sizeof(int), stream>>>(G);
+}
+
+static __host__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> schedule(
+    const at::Tensor &topk_all,
+    const int num_local_experts,
+    const int schedule_capacity,
+    const int rank
+) {
+    const int world_size = static_cast<int>(topk_all.size(0));
+    at::Tensor schedule_peer_rank = at::empty({schedule_capacity}, topk_all.options().dtype(at::kInt));
+    at::Tensor schedule_peer_token_idx = at::empty({schedule_capacity}, topk_all.options().dtype(at::kInt));
+    at::Tensor num_tokens = at::zeros({1}, topk_all.options().dtype(at::kInt));
+    at::Tensor tokens_per_expert = at::empty({num_local_experts}, topk_all.options().dtype(at::kInt));
+    at::Tensor tokens_per_expert_and_peer = at::zeros({num_local_experts * world_size}, topk_all.options().dtype(at::kInt));
+    schedule_peer_rank.fill_(-1);
+
+    schedule_out(topk_all, num_local_experts, rank,
+                 schedule_peer_rank, schedule_peer_token_idx, num_tokens,
+                 tokens_per_expert, tokens_per_expert_and_peer);
 
     return {schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert};
 }

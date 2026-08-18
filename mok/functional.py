@@ -495,16 +495,19 @@ def forward(
         schedule:            MoKSchedule
         x:                   bfloat16 [num_local_tokens, hidden_size]
         router_weights:      float32 [num_local_tokens, topk]
-        shared_gate_weights: bfloat16 [intermediate_size, hidden_size]
-        shared_up_weights:   bfloat16 [intermediate_size, hidden_size]
-        shared_down_weights: bfloat16 [hidden_size, intermediate_size]
-        routed_gate_weights: bfloat16 [num_local_experts, intermediate_size, hidden_size] or MXFP8 data/scale tuple
-        routed_up_weights:   bfloat16 [num_local_experts, intermediate_size, hidden_size] or MXFP8 data/scale tuple
-        routed_down_weights: bfloat16 [num_local_experts, hidden_size, intermediate_size] or MXFP8 data/scale tuple
+        shared_gate_weights: bfloat16 [shared_intermediate_size, hidden_size]
+        shared_up_weights:   bfloat16 [shared_intermediate_size, hidden_size]
+        shared_down_weights: bfloat16 [hidden_size, shared_intermediate_size]
+        routed_gate_weights: bfloat16 [num_local_experts, routed_intermediate_size, hidden_size] or MXFP8 data/scale tuple
+        routed_up_weights:   bfloat16 [num_local_experts, routed_intermediate_size, hidden_size] or MXFP8 data/scale tuple
+        routed_down_weights: bfloat16 [num_local_experts, hidden_size, routed_intermediate_size] or MXFP8 data/scale tuple
 
     Outputs:
         output:          bfloat16 [num_local_tokens, hidden_size]
         forward_context: MoKForwardContext
+
+    The BF16 path permits distinct shared and routed intermediate sizes. The
+    MXFP8 path currently requires them to be equal.
     """
     validate_inputs(config, workspace, schedule, x, router_weights)
 
@@ -604,22 +607,25 @@ def backward(
         grad_output:         bfloat16 [num_local_tokens, hidden_size]
         x:                   bfloat16 [num_local_tokens, hidden_size]
         router_weights:      float32 [num_local_tokens, topk]
-        shared_gate_weights: bfloat16 [intermediate_size, hidden_size]
-        shared_up_weights:   bfloat16 [intermediate_size, hidden_size]
-        shared_down_weights: bfloat16 [hidden_size, intermediate_size]
-        routed_gate_weights: bfloat16 [num_local_experts, intermediate_size, hidden_size] or MXFP8 tensor tuple
-        routed_up_weights:   bfloat16 [num_local_experts, intermediate_size, hidden_size] or MXFP8 tensor tuple
-        routed_down_weights: bfloat16 [num_local_experts, hidden_size, intermediate_size] or MXFP8 tensor tuple
+        shared_gate_weights: bfloat16 [shared_intermediate_size, hidden_size]
+        shared_up_weights:   bfloat16 [shared_intermediate_size, hidden_size]
+        shared_down_weights: bfloat16 [hidden_size, shared_intermediate_size]
+        routed_gate_weights: bfloat16 [num_local_experts, routed_intermediate_size, hidden_size] or MXFP8 tensor tuple
+        routed_up_weights:   bfloat16 [num_local_experts, routed_intermediate_size, hidden_size] or MXFP8 tensor tuple
+        routed_down_weights: bfloat16 [num_local_experts, hidden_size, routed_intermediate_size] or MXFP8 tensor tuple
 
     Outputs:
         d_x:                   bfloat16 [num_local_tokens, hidden_size]
         d_router_weights:      float32 [num_local_tokens, topk]
-        d_routed_gate_weights: bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        d_routed_up_weights:   bfloat16 [num_local_experts, intermediate_size, hidden_size]
-        d_routed_down_weights: bfloat16 [num_local_experts, hidden_size, intermediate_size]
-        d_shared_gate_weights: bfloat16 [intermediate_size, hidden_size]
-        d_shared_up_weights:   bfloat16 [intermediate_size, hidden_size]
-        d_shared_down_weights: bfloat16 [hidden_size, intermediate_size]
+        d_routed_gate_weights: bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        d_routed_up_weights:   bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
+        d_routed_down_weights: bfloat16 [num_local_experts, hidden_size, routed_intermediate_size]
+        d_shared_gate_weights: bfloat16 [shared_intermediate_size, hidden_size]
+        d_shared_up_weights:   bfloat16 [shared_intermediate_size, hidden_size]
+        d_shared_down_weights: bfloat16 [hidden_size, shared_intermediate_size]
+
+    The BF16 path permits distinct shared and routed intermediate sizes. The
+    MXFP8 path currently requires them to be equal.
     """
     validate_inputs(config, workspace, schedule, x, router_weights, grad_output)
     if not isinstance(forward_context, MoKForwardContext):

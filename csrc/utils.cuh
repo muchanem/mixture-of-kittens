@@ -113,12 +113,12 @@ static __device__ __forceinline__ void fwd_epilogue_kernel(const globals_fwd_epi
     }
 }
 
-static __host__ at::Tensor fwd_epilogue(
+static __host__ void fwd_epilogue_out(
     const at::Tensor &y_shared,
     const at::Tensor &combine_buffer,
-    const at::Tensor &topk_weights
+    const at::Tensor &topk_weights,
+    const at::Tensor &output
 ) {
-    at::Tensor output = at::empty_like(y_shared);
     globals_fwd_epilogue g {
         .y_shared = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(y_shared),
         .combine_buffer = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(combine_buffer),
@@ -126,6 +126,15 @@ static __host__ at::Tensor fwd_epilogue(
         .output = kittens::py::tensor_to_gl<globals_fwd_epilogue::activation_gl>(output)
     };
     kittens::py::launch_kernel<config_fwd_epilogue, globals_fwd_epilogue, fwd_epilogue_kernel>(g);
+}
+
+static __host__ at::Tensor fwd_epilogue(
+    const at::Tensor &y_shared,
+    const at::Tensor &combine_buffer,
+    const at::Tensor &topk_weights
+) {
+    at::Tensor output = at::empty_like(y_shared);
+    fwd_epilogue_out(y_shared, combine_buffer, topk_weights, output);
     return output;
 }
 
@@ -146,7 +155,12 @@ struct globals_bwd_epilogue {
     activation_gl d_x;               // (num_local_tokens, H)
 
     __host__ inline dim3 grid() const {
-        return dim3((d_x_shared.cols() + Nb - 1) / Nb, d_x_shared.rows());
+        const int col_blocks = (d_x_shared.cols() + Nb - 1) / Nb;
+        // grid.y is limited to 65,535, which is one token short of the
+        // 65,536-token training shape used by Grug MoE. Flatten the token and
+        // column dimensions into grid.x, whose architectural limit is much
+        // larger, without changing the number or work of the CTAs.
+        return dim3(col_blocks * d_x_shared.rows());
     }
     __host__ inline int dynamic_shared_memory() const { return (d_x_routed_buffer.rows() / d_x_shared.rows() + 1) * sizeof(token_vec) + 1024; }
 };
@@ -157,8 +171,9 @@ static __device__ __forceinline__ void bwd_epilogue_kernel(const globals_bwd_epi
     const int tid = threadIdx.x;
     const int topk = g.d_x_routed_buffer.rows() / g.d_x_shared.rows();
     const int num_vecs = topk + 1;
-    const int token_idx = blockIdx.y;
-    const int col_block_idx = blockIdx.x;
+    const int col_blocks = (g.d_x_shared.cols() + globals_bwd_epilogue::Nb - 1) / globals_bwd_epilogue::Nb;
+    const int token_idx = blockIdx.x / col_blocks;
+    const int col_block_idx = blockIdx.x % col_blocks;
 
     extern __shared__ int __shm[];
     auto *token_vecs = reinterpret_cast<globals_bwd_epilogue::token_vec*>((reinterpret_cast<uint64_t>(&__shm[0]) + 1023) & ~uint64_t(1023));
@@ -188,14 +203,22 @@ static __device__ __forceinline__ void bwd_epilogue_kernel(const globals_bwd_epi
         tma::store_async(g.d_x, token_vecs[0], {token_idx, col_block_idx});
 }
 
-static __host__ at::Tensor bwd_epilogue(const at::Tensor &d_x_shared, const at::Tensor &d_x_routed_buffer) {
-    at::Tensor d_x = at::empty_like(d_x_shared);
+static __host__ void bwd_epilogue_out(
+    const at::Tensor &d_x_shared,
+    const at::Tensor &d_x_routed_buffer,
+    const at::Tensor &d_x
+) {
     globals_bwd_epilogue g {
         .d_x_shared = kittens::py::tensor_to_gl<globals_bwd_epilogue::activation_gl>(d_x_shared),
         .d_x_routed_buffer = kittens::py::tensor_to_gl<globals_bwd_epilogue::activation_gl>(d_x_routed_buffer),
         .d_x = kittens::py::tensor_to_gl<globals_bwd_epilogue::activation_gl>(d_x)
     };
     kittens::py::launch_kernel<config_bwd_epilogue, globals_bwd_epilogue, bwd_epilogue_kernel>(g);
+}
+
+static __host__ at::Tensor bwd_epilogue(const at::Tensor &d_x_shared, const at::Tensor &d_x_routed_buffer) {
+    at::Tensor d_x = at::empty_like(d_x_shared);
+    bwd_epilogue_out(d_x_shared, d_x_routed_buffer, d_x);
     return d_x;
 }
 
@@ -237,6 +260,23 @@ __device__ __forceinline__ void kernel(const globals &G) {
     tma::store_async_wait();
 }
 
+static __host__ void entrypoint_out(
+    const int *top_experts,
+    int *all_gather_top_experts_buffer_multicast_ptr,
+    int numel,
+    int rank,
+    int chunk_bytes
+) {
+    globals G {
+        .local_ptr = const_cast<int *>(top_experts),
+        .multicast_ptr = all_gather_top_experts_buffer_multicast_ptr,
+        .rank = rank,
+        .numel = numel,
+        .chunk_bytes = chunk_bytes,
+    };
+    kittens::py::launch_kernel<config, globals, kernel>(G);
+}
+
 static __host__ void entrypoint(
     const at::Tensor &top_experts,
     const at::Tensor &all_gather_top_experts_buffer,
@@ -245,16 +285,10 @@ static __host__ void entrypoint(
     int chunk_bytes
 ) {
     (void)all_gather_top_experts_buffer;
-    const int numel = top_experts.numel();
-
-    globals G {
-        .local_ptr = top_experts.data_ptr<int>(),
-        .multicast_ptr = reinterpret_cast<int *>(all_gather_top_experts_buffer_multicast_ptr),
-        .rank = rank,
-        .numel = numel,
-        .chunk_bytes = chunk_bytes,
-    };
-    kittens::py::launch_kernel<config, globals, kernel>(G);
+    entrypoint_out(
+        top_experts.data_ptr<int>(),
+        reinterpret_cast<int *>(all_gather_top_experts_buffer_multicast_ptr),
+        top_experts.numel(), rank, chunk_bytes);
 }
 
 } // namespace all_gather_top_experts
@@ -289,22 +323,32 @@ __device__ __forceinline__ void kernel(const globals &G) {
     asm volatile("{fence.acquire.sys;}" ::: "memory");
 }
 
+static __host__ void entrypoint_out(
+    uint32_t *barrier_buffer_local_ptr,
+    uint32_t *barrier_buffer_multicast_ptr,
+    uint32_t *target_ptr,
+    uint32_t ep_size
+) {
+    globals G {
+        .multicast_ptr = barrier_buffer_multicast_ptr,
+        .local_ptr = barrier_buffer_local_ptr,
+        .target_ptr = target_ptr,
+        .ep_size = ep_size,
+    };
+    kittens::py::launch_kernel<config, globals, kernel>(G);
+}
+
 static __host__ void entrypoint(
     const at::Tensor &barrier_buffer,
     const std::vector<int64_t> &barrier_buffer_ptrs,
     int64_t barrier_buffer_multicast_ptr,
     const at::Tensor &target
 ) {
-    const int64_t barrier_buffer_local_ptr = reinterpret_cast<int64_t>(barrier_buffer.data_ptr<int>());
-    const int64_t target_ptr = reinterpret_cast<int64_t>(target.data_ptr<int>());
-
-    globals G {
-        .multicast_ptr = reinterpret_cast<uint32_t *>(barrier_buffer_multicast_ptr),
-        .local_ptr = reinterpret_cast<uint32_t *>(barrier_buffer_local_ptr),
-        .target_ptr = reinterpret_cast<uint32_t *>(target_ptr),
-        .ep_size = static_cast<uint32_t>(barrier_buffer_ptrs.size()),
-    };
-    kittens::py::launch_kernel<config, globals, kernel>(G);
+    entrypoint_out(
+        reinterpret_cast<uint32_t *>(barrier_buffer.data_ptr<int>()),
+        reinterpret_cast<uint32_t *>(barrier_buffer_multicast_ptr),
+        reinterpret_cast<uint32_t *>(target.data_ptr<int>()),
+        static_cast<uint32_t>(barrier_buffer_ptrs.size()));
 }
 
 } // namespace barrier_all

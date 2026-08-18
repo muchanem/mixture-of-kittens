@@ -275,18 +275,19 @@ struct globals_bwd {
         const int num_macrobatches = (capacity + macrobatch_size - 1) / macrobatch_size;
         const int shared_row_blocks = d_y_shared.rows() / config::MLP_Mb;
         const int minibatch_row_blocks = minibatch_size / config::MLP_Mb;
-        const int intermediate_dim_col_blocks = hidden_shared.cols() / config::MLP_Nb;
+        const int shared_intermediate_dim_col_blocks = hidden_shared.cols() / config::MLP_Nb;
+        const int routed_intermediate_dim_col_blocks = hidden_fp8_routed.cols() / config::MLP_Nb;
         const int hidden_dim_col_blocks = d_y_shared.cols() / config::MLP_Nb;
         const int shared_swiglu_bwd_tiles = (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb);
         const int minibatch_swiglu_tiles = (minibatch_size / config::SWIGLU_Mb) * (hidden_fp8_routed.cols() / config::SWIGLU_Nb);
         const int shared_swiglu_bwd_tasks = (shared_swiglu_bwd_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
         const int minibatch_swiglu_bwd_tasks = (minibatch_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
         const int minibatch_swiglu_fwd_tasks = (minibatch_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
-        const int shared_tasks = shared_row_blocks * intermediate_dim_col_blocks + shared_swiglu_bwd_tasks + shared_row_blocks * hidden_dim_col_blocks + 3 * intermediate_dim_col_blocks * hidden_dim_col_blocks;
-        const int minibatch_bwd_tasks = minibatch_row_blocks * intermediate_dim_col_blocks + minibatch_swiglu_bwd_tasks + minibatch_row_blocks * hidden_dim_col_blocks;
-        const int minibatch_replay_tasks = 2 * minibatch_row_blocks * intermediate_dim_col_blocks + minibatch_swiglu_fwd_tasks;
+        const int shared_tasks = shared_row_blocks * shared_intermediate_dim_col_blocks + shared_swiglu_bwd_tasks + shared_row_blocks * hidden_dim_col_blocks + 3 * shared_intermediate_dim_col_blocks * hidden_dim_col_blocks;
+        const int minibatch_bwd_tasks = minibatch_row_blocks * routed_intermediate_dim_col_blocks + minibatch_swiglu_bwd_tasks + minibatch_row_blocks * hidden_dim_col_blocks;
+        const int minibatch_replay_tasks = 2 * minibatch_row_blocks * routed_intermediate_dim_col_blocks + minibatch_swiglu_fwd_tasks;
         const int num_replay_minibatches = (num_macrobatches - 1) * (macrobatch_size / minibatch_size);
-        const int wgrad_tasks = 3 * w_routed_gate.depth() * intermediate_dim_col_blocks * hidden_dim_col_blocks;
+        const int wgrad_tasks = 3 * w_routed_gate.depth() * routed_intermediate_dim_col_blocks * hidden_dim_col_blocks;
         return dim3(config::CLUSTER_SIZE * (shared_tasks + num_minibatches * minibatch_bwd_tasks + num_replay_minibatches * minibatch_replay_tasks + num_macrobatches * wgrad_tasks) + num_comm_sms);
     }
 };
@@ -1645,7 +1646,10 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_fwd_kernel(co
         else if (minibatch_task_idx < 2 * minibatch_routed_gate_up_tasks + minibatch_routed_swiglu_tasks) return true; // routed swiglu
         else return false; // routed down
     };
-    const int hidden_row_block_ready_required_count = (config::MLP_Mb / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
+    const int shared_hidden_row_block_ready_required_count =
+        (config::MLP_Mb / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
+    const int routed_hidden_row_block_ready_required_count =
+        (config::MLP_Mb / config::SWIGLU_Mb) * (g.hidden_fp8_routed.cols() / config::SWIGLU_Nb);
 
     for (int task_iter = 0; cluster_idx >= 0 && cluster_idx < true_num_clusters; ++task_iter) {
         const int clc_stage = task_iter % config::CLC_PIPE_DEPTH;
@@ -1696,7 +1700,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_fwd_kernel(co
                                       d_tt, a_sc_tt, b_sc_tt,
                                       gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                       num_tokens, macrobatch_size, g.minibatch_size, 0, 0, task_idx, cta_rank,
-                                      0, 0, hidden_row_block_ready_required_count, 0, 0, smem_base_addr);
+                                      0, 0, shared_hidden_row_block_ready_required_count, 0, 0, smem_base_addr);
         } else {
             // Routed expert with macro/minibatching
             const int task_ordered_global_minibatch_idx = (compute_cluster_idx - shared_tasks) / minibatch_tasks;
@@ -1751,7 +1755,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_fwd_kernel(co
                                            d_tt, a_sc_tt, b_sc_tt,
                                            gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                            num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, minibatch_idx, task_idx, cta_rank,
-                                           0, shared_row_blocks, hidden_row_block_ready_required_count, 0, 0, smem_base_addr);
+                                           0, shared_row_blocks, routed_hidden_row_block_ready_required_count, 0, 0, smem_base_addr);
             }
         }
 
@@ -1924,9 +1928,7 @@ dispatch_mlp_swiglu_combine_fwd_mxfp8(
             y_shared, y_routed};
 }
 
-static __host__ __forceinline__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-                                           at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-dispatch_mlp_swiglu_combine_fwd_bf16(
+static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_fwd_bf16_out(
     const at::Tensor &x,
     const std::vector<int64_t> &x_ptrs,
     const at::Tensor &combine_buffer,
@@ -1944,19 +1946,34 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
     int topk,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    const at::Tensor &x_routed,
+    const at::Tensor &gate_shared,
+    const at::Tensor &gate_routed,
+    const at::Tensor &up_shared,
+    const at::Tensor &up_routed,
+    const at::Tensor &hidden_shared,
+    const at::Tensor &hidden_routed,
+    const at::Tensor &y_shared,
+    const at::Tensor &y_routed,
+    const at::Tensor &x_routed_ready,
+    const at::Tensor &gate_up_tile_ready,
+    const at::Tensor &hidden_row_block_ready,
+    const at::Tensor &y_routed_ready,
+    const at::Tensor &y_routed_done
 ) {
     static_assert(!USE_MXFP8);
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int hidden_dim = x.size(1);
-    const int intermediate_dim = w_shared_gate.size(0);
+    const int shared_intermediate_dim = w_shared_gate.size(0);
+    const int routed_intermediate_dim = w_routed_gate.size(1);
     const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
     const int num_global_row_blocks = schedule_capacity / (config::MLP_Mb / config::CLUSTER_SIZE);
     const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
     const int routed_row_blocks = schedule_capacity / config::MLP_Mb;
-    const int shared_gate_up_tasks = shared_row_blocks * (intermediate_dim / config::MLP_Nb);
-    const int routed_gate_up_tasks = routed_row_blocks * (intermediate_dim / config::MLP_Nb);
+    const int shared_gate_up_tasks = shared_row_blocks * (shared_intermediate_dim / config::MLP_Nb);
+    const int routed_gate_up_tasks = routed_row_blocks * (routed_intermediate_dim / config::MLP_Nb);
 
     activation_bf16_pgl x_routed_send_buffer_data;
     activation_bf16_pgl y_routed_recv_buffer_data;
@@ -1964,21 +1981,6 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
         x_routed_send_buffer_data[i] = reinterpret_cast<bf16*>(x_ptrs[i]);
         y_routed_recv_buffer_data[i] = reinterpret_cast<bf16*>(combine_buffer_ptrs[i]);
     }
-
-    at::Tensor x_routed = at::empty({macrobatch_size, hidden_dim}, x.options());
-    at::Tensor gate_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
-    at::Tensor gate_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
-    at::Tensor up_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
-    at::Tensor up_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
-    at::Tensor hidden_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
-    at::Tensor hidden_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
-    at::Tensor y_shared = at::empty_like(x);
-    at::Tensor y_routed = at::empty_like(x_routed);
-    at::Tensor x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
-    at::Tensor gate_up_tile_ready = at::zeros({shared_gate_up_tasks + routed_gate_up_tasks}, tokens_per_expert.options());
-    at::Tensor hidden_row_block_ready = at::zeros({shared_row_blocks + routed_row_blocks}, tokens_per_expert.options());
-    at::Tensor y_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
-    at::Tensor y_routed_done = at::zeros({num_global_row_blocks}, tokens_per_expert.options());
 
     globals_fwd g {
         .x_shared = kittens::py::tensor_to_gl<mlp_bf16_gl>(x),
@@ -2028,36 +2030,98 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
     };
 
     kittens::py::launch_kernel<config, globals_fwd, dispatch_mlp_swiglu_combine_fwd_kernel>(g);
+}
+
+static __host__ __forceinline__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                           at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+dispatch_mlp_swiglu_combine_fwd_bf16(
+    const at::Tensor &x,
+    const std::vector<int64_t> &x_ptrs,
+    const at::Tensor &combine_buffer,
+    const std::vector<int64_t> &combine_buffer_ptrs,
+    const at::Tensor &w_shared_gate,
+    const at::Tensor &w_routed_gate,
+    const at::Tensor &w_shared_up,
+    const at::Tensor &w_routed_up,
+    const at::Tensor &w_shared_down,
+    const at::Tensor &w_routed_down,
+    const at::Tensor &schedule_peer_rank,
+    const at::Tensor &schedule_peer_token_idx,
+    const at::Tensor &num_tokens,
+    const at::Tensor &tokens_per_expert,
+    int topk,
+    int num_comm_sms,
+    int macrobatch_size,
+    int minibatch_size
+) {
+    const int num_local_tokens = x.size(0);
+    const int schedule_capacity = schedule_peer_rank.size(0);
+    const int hidden_dim = x.size(1);
+    const int shared_intermediate_dim = w_shared_gate.size(0);
+    const int routed_intermediate_dim = w_routed_gate.size(1);
+    const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
+    const int num_global_row_blocks = schedule_capacity / (config::MLP_Mb / config::CLUSTER_SIZE);
+    const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
+    const int routed_row_blocks = schedule_capacity / config::MLP_Mb;
+    const int shared_gate_up_tasks = shared_row_blocks * (shared_intermediate_dim / config::MLP_Nb);
+    const int routed_gate_up_tasks = routed_row_blocks * (routed_intermediate_dim / config::MLP_Nb);
+
+    at::Tensor x_routed = at::empty({macrobatch_size, hidden_dim}, x.options());
+    at::Tensor gate_shared = at::empty({num_local_tokens, shared_intermediate_dim}, x.options());
+    at::Tensor gate_routed = at::empty({macrobatch_size, routed_intermediate_dim}, x.options());
+    at::Tensor up_shared = at::empty({num_local_tokens, shared_intermediate_dim}, x.options());
+    at::Tensor up_routed = at::empty({macrobatch_size, routed_intermediate_dim}, x.options());
+    at::Tensor hidden_shared = at::empty({num_local_tokens, shared_intermediate_dim}, x.options());
+    at::Tensor hidden_routed = at::empty({macrobatch_size, routed_intermediate_dim}, x.options());
+    at::Tensor y_shared = at::empty_like(x);
+    at::Tensor y_routed = at::empty_like(x_routed);
+    at::Tensor x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
+    at::Tensor gate_up_tile_ready = at::zeros({shared_gate_up_tasks + routed_gate_up_tasks}, tokens_per_expert.options());
+    at::Tensor hidden_row_block_ready = at::zeros({shared_row_blocks + routed_row_blocks}, tokens_per_expert.options());
+    at::Tensor y_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
+    at::Tensor y_routed_done = at::zeros({num_global_row_blocks}, tokens_per_expert.options());
+
+    dispatch_mlp_swiglu_combine_fwd_bf16_out(
+        x, x_ptrs, combine_buffer, combine_buffer_ptrs,
+        w_shared_gate, w_routed_gate, w_shared_up, w_routed_up,
+        w_shared_down, w_routed_down,
+        schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
+        topk, num_comm_sms, macrobatch_size, minibatch_size,
+        x_routed, gate_shared, gate_routed, up_shared, up_routed,
+        hidden_shared, hidden_routed, y_shared, y_routed,
+        x_routed_ready, gate_up_tile_ready, hidden_row_block_ready,
+        y_routed_ready, y_routed_done);
     return {x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, y_shared, y_routed};
 }
 
 static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(const globals_bwd &g) {
     const int num_local_experts = g.w_routed_gate.depth();
-    const int intermediate_dim_col_blocks = g.hidden_shared.cols() / config::MLP_Nb;
+    const int shared_intermediate_dim_col_blocks = g.hidden_shared.cols() / config::MLP_Nb;
+    const int routed_intermediate_dim_col_blocks = g.hidden_fp8_routed.cols() / config::MLP_Nb;
     const int hidden_dim_col_blocks = g.d_y_shared.cols() / config::MLP_Nb;
 
     int cluster_idx = clusterIdx().x;
     const int cta_rank = cluster_ctarank();
 
     const int shared_row_blocks = g.d_y_shared.rows() / config::MLP_Mb;
-    const int shared_dgrad_down_tasks = shared_row_blocks * intermediate_dim_col_blocks;
+    const int shared_dgrad_down_tasks = shared_row_blocks * shared_intermediate_dim_col_blocks;
     const int shared_swiglu_bwd_tiles = (g.hidden_shared.rows() / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
     const int shared_swiglu_bwd_tasks = (shared_swiglu_bwd_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
     const int shared_dgrad_gate_up_tasks = shared_row_blocks * hidden_dim_col_blocks;
-    const int shared_wgrad_tasks = intermediate_dim_col_blocks * hidden_dim_col_blocks; // per weight matrix
+    const int shared_wgrad_tasks = shared_intermediate_dim_col_blocks * hidden_dim_col_blocks; // per weight matrix
     const int shared_tasks = shared_dgrad_down_tasks + shared_swiglu_bwd_tasks + shared_dgrad_gate_up_tasks + 3 * shared_wgrad_tasks;
 
     const int minibatch_routed_row_blocks = g.minibatch_size / config::MLP_Mb;
-    const int minibatch_routed_dgrad_down_tasks = minibatch_routed_row_blocks * intermediate_dim_col_blocks;
+    const int minibatch_routed_dgrad_down_tasks = minibatch_routed_row_blocks * routed_intermediate_dim_col_blocks;
     const int minibatch_routed_swiglu_tiles = (g.minibatch_size / config::SWIGLU_Mb) * (g.hidden_fp8_routed.cols() / config::SWIGLU_Nb);
     const int minibatch_routed_swiglu_bwd_tasks = (minibatch_routed_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
     const int minibatch_routed_dgrad_gate_up_tasks = minibatch_routed_row_blocks * hidden_dim_col_blocks;
     const int minibatch_routed_bwd_tasks = minibatch_routed_dgrad_down_tasks + minibatch_routed_swiglu_bwd_tasks + minibatch_routed_dgrad_gate_up_tasks;
 
-    const int wgrad_matrix_tasks = num_local_experts * intermediate_dim_col_blocks * hidden_dim_col_blocks;
+    const int wgrad_matrix_tasks = num_local_experts * routed_intermediate_dim_col_blocks * hidden_dim_col_blocks;
     const int wgrad_tasks = 3 * wgrad_matrix_tasks;
 
-    const int minibatch_routed_gate_up_tasks = minibatch_routed_row_blocks * intermediate_dim_col_blocks;
+    const int minibatch_routed_gate_up_tasks = minibatch_routed_row_blocks * routed_intermediate_dim_col_blocks;
     const int minibatch_routed_swiglu_fwd_tasks = (minibatch_routed_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
     const int minibatch_routed_replay_tasks = 2 * minibatch_routed_gate_up_tasks + minibatch_routed_swiglu_fwd_tasks;
 
@@ -2238,7 +2302,10 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                minibatch_task_idx < minibatch_routed_dgrad_down_tasks + minibatch_routed_swiglu_bwd_tasks; // swiglu bwd
     };
 
-    const int d_gate_up_row_block_ready_required_count = (config::MLP_Mb / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
+    const int shared_d_gate_up_row_block_ready_required_count =
+        (config::MLP_Mb / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
+    const int routed_d_gate_up_row_block_ready_required_count =
+        (config::MLP_Mb / config::SWIGLU_Mb) * (g.hidden_fp8_routed.cols() / config::SWIGLU_Nb);
     const index_gl *buffer_done = num_macrobatches > 1 ? &g.routed_buffers_done : nullptr;
 
     for (int task_iter = 0; cluster_idx >= 0 && cluster_idx < true_num_clusters; ++task_iter) {
@@ -2283,7 +2350,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                       d_tt, a_sc_tt, b_sc_tt,
                                       gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                       num_tokens, macrobatch_size, g.minibatch_size, 0, 0, task_idx, cta_rank,
-                                      0, 0, d_gate_up_row_block_ready_required_count, 0, 0, smem_base_addr);
+                                      0, 0, shared_d_gate_up_row_block_ready_required_count, 0, 0, smem_base_addr);
         } else if (compute_cluster_idx < shared_dgrad_down_tasks + shared_swiglu_bwd_tasks + shared_dgrad_gate_up_tasks + shared_wgrad_tasks) {
             // Shared wgrad down: d_w_shared_down += d_y_shared^T @ hidden_shared
             const int task_idx = compute_cluster_idx - shared_dgrad_down_tasks - shared_swiglu_bwd_tasks - shared_dgrad_gate_up_tasks;
@@ -2303,7 +2370,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                             d_tt, a_sc_tt, b_sc_tt,
                                             gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                             num_tokens, macrobatch_size, g.minibatch_size, 0, 0, task_idx, cta_rank,
-                                            0, 0, d_gate_up_row_block_ready_required_count, 0, 0, smem_base_addr);
+                                            0, 0, shared_d_gate_up_row_block_ready_required_count, 0, 0, smem_base_addr);
         } else if (compute_cluster_idx < shared_tasks) {
             // Shared wgrad up: d_w_shared_up += d_up_shared^T @ x_shared
             const int task_idx = compute_cluster_idx - shared_dgrad_down_tasks - shared_swiglu_bwd_tasks - shared_dgrad_gate_up_tasks - 2 * shared_wgrad_tasks;
@@ -2313,7 +2380,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                             d_tt, a_sc_tt, b_sc_tt,
                                             gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                             num_tokens, macrobatch_size, g.minibatch_size, 0, 0, task_idx, cta_rank,
-                                            0, 0, d_gate_up_row_block_ready_required_count, 0, 0, smem_base_addr);
+                                            0, 0, shared_d_gate_up_row_block_ready_required_count, 0, 0, smem_base_addr);
         } else {
             // Routed / replay tasks
             const int global_routed_task_idx = compute_cluster_idx - shared_tasks;
@@ -2394,7 +2461,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                d_tt, a_sc_tt, b_sc_tt,
                                                gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, minibatch_idx, task_idx, cta_rank,
-                                               0, shared_row_blocks, d_gate_up_row_block_ready_required_count, 0, macrobatch_idx, smem_base_addr);
+                                               0, shared_row_blocks, routed_d_gate_up_row_block_ready_required_count, 0, macrobatch_idx, smem_base_addr);
                 } else if (routed_task_idx < num_routed_tasks + wgrad_matrix_tasks) {
                     // Wgrad down: d_w_routed_down += d_y_routed^T @ hidden_routed
                     const int task_idx = routed_task_idx - num_routed_tasks;
@@ -2405,7 +2472,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                      d_tt, a_sc_tt, b_sc_tt,
                                                      gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                      num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, 0, task_idx, cta_rank,
-                                                     g.d_y_shared.cols(), 0, d_gate_up_row_block_ready_required_count, 0, macrobatch_idx, smem_base_addr);
+                                                     g.d_y_shared.cols(), 0, routed_d_gate_up_row_block_ready_required_count, 0, macrobatch_idx, smem_base_addr);
                 } else if (routed_task_idx < num_routed_tasks + 2 * wgrad_matrix_tasks) {
                     // Wgrad gate: d_w_routed_gate += d_gate_routed^T @ x_routed
                     const int task_idx = routed_task_idx - num_routed_tasks - wgrad_matrix_tasks;
@@ -2416,7 +2483,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                      d_tt, a_sc_tt, b_sc_tt,
                                                      gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                      num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, 0, task_idx, cta_rank,
-                                                     g.d_y_shared.cols(), shared_row_blocks, d_gate_up_row_block_ready_required_count,
+                                                     g.d_y_shared.cols(), shared_row_blocks, routed_d_gate_up_row_block_ready_required_count,
                                                      0, macrobatch_idx, smem_base_addr);
                 } else {
                     // Wgrad up: d_w_routed_up += d_up_routed^T @ x_routed
@@ -2428,7 +2495,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                      d_tt, a_sc_tt, b_sc_tt,
                                                      gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                      num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, 0, task_idx, cta_rank,
-                                                     g.d_y_shared.cols(), shared_row_blocks, d_gate_up_row_block_ready_required_count,
+                                                     g.d_y_shared.cols(), shared_row_blocks, routed_d_gate_up_row_block_ready_required_count,
                                                      0, macrobatch_idx, smem_base_addr);
                 }
             }
@@ -2699,10 +2766,7 @@ dispatch_mlp_swiglu_combine_bwd_mxfp8(
             d_w_shared_gate, d_w_routed_gate, d_w_shared_up, d_w_routed_up, d_w_shared_down, d_w_routed_down};
 }
 
-static __host__ __forceinline__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-                                           at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-                                           at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-dispatch_mlp_swiglu_combine_bwd_bf16(
+static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_bf16_out(
     const at::Tensor &d_y_buffer,
     const std::vector<int64_t> &d_y_buffer_ptrs,
     const at::Tensor &d_x_routed_buffer,
@@ -2733,19 +2797,47 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
     int topk,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    const at::Tensor &router_weights,
+    const at::Tensor &d_router_weight_partials,
+    const at::Tensor &d_y_routed,
+    const at::Tensor &d_hidden_shared,
+    const at::Tensor &d_hidden_routed,
+    const at::Tensor &d_gate_shared,
+    const at::Tensor &d_gate_routed,
+    const at::Tensor &d_up_shared,
+    const at::Tensor &d_up_routed,
+    const at::Tensor &d_x_shared,
+    const at::Tensor &d_x_routed,
+    const at::Tensor &d_w_shared_gate,
+    const at::Tensor &d_w_routed_gate,
+    const at::Tensor &d_w_shared_up,
+    const at::Tensor &d_w_routed_up,
+    const at::Tensor &d_w_shared_down,
+    const at::Tensor &d_w_routed_down,
+    const at::Tensor &d_y_routed_ready,
+    const at::Tensor &d_hidden_ready,
+    const at::Tensor &d_gate_up_ready,
+    const at::Tensor &d_x_routed_ready,
+    const at::Tensor &replayed_x_routed_ready,
+    const at::Tensor &replayed_gate_up_ready,
+    const at::Tensor &replayed_hidden_ready,
+    const at::Tensor &routed_buffers_done,
+    const at::Tensor &router_weights_ready
 ) {
     static_assert(!USE_MXFP8);
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int hidden_dim = x.size(1);
-    const int intermediate_dim = w_shared_gate.size(0);
+    const int shared_intermediate_dim = w_shared_gate.size(0);
+    const int routed_intermediate_dim = w_routed_gate.size(1);
     const int num_local_experts = w_routed_gate.size(0);
     const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
     const int num_macrobatches = (schedule_capacity + macrobatch_size - 1) / macrobatch_size;
     const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
     const int routed_row_blocks = schedule_capacity / config::MLP_Mb;
-    const int intermediate_dim_col_blocks = intermediate_dim / config::MLP_Nb;
+    const int shared_intermediate_dim_col_blocks = shared_intermediate_dim / config::MLP_Nb;
+    const int routed_intermediate_dim_col_blocks = routed_intermediate_dim / config::MLP_Nb;
 
     activation_bf16_pgl x_routed_send_buffer_data;
     activation_bf16_pgl d_y_buffer_data;
@@ -2759,34 +2851,6 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
         router_weight_buffer_data[i] = reinterpret_cast<float*>(router_weight_buffer_ptrs[i]);
         d_router_weight_buffer_data[i] = reinterpret_cast<float*>(d_router_weight_buffer_ptrs[i]);
     }
-
-    at::Tensor router_weights = at::empty({macrobatch_size}, router_weight_buffer.options());
-    at::Tensor d_router_weight_partials = at::empty({macrobatch_size, intermediate_dim / config::SWIGLU_Nb}, router_weight_buffer.options());
-    at::Tensor d_y_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_hidden_shared = at::empty({num_local_tokens, intermediate_dim}, d_y_buffer.options());
-    at::Tensor d_hidden_routed = at::empty({macrobatch_size, intermediate_dim}, d_y_buffer.options());
-    at::Tensor d_gate_shared = at::empty_like(d_hidden_shared);
-    at::Tensor d_gate_routed = at::empty_like(d_hidden_routed);
-    at::Tensor d_up_shared = at::empty_like(d_hidden_shared);
-    at::Tensor d_up_routed = at::empty_like(d_hidden_routed);
-    at::Tensor d_x_shared = at::empty({num_local_tokens, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_x_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_w_shared_gate = at::empty({intermediate_dim, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_w_routed_gate = at::empty(w_routed_gate.sizes(), w_routed_gate.options());
-    at::Tensor d_w_shared_up = at::empty({intermediate_dim, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_w_routed_up = at::empty(w_routed_up.sizes(), w_routed_up.options());
-    at::Tensor d_w_shared_down = at::empty({hidden_dim, intermediate_dim}, d_y_buffer.options());
-    at::Tensor d_w_routed_down = at::empty(w_routed_down.sizes(), w_routed_down.options());
-
-    at::Tensor d_y_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
-    at::Tensor d_hidden_ready = at::zeros({(shared_row_blocks + routed_row_blocks) * intermediate_dim_col_blocks}, tokens_per_expert.options());
-    at::Tensor d_gate_up_ready = at::zeros({shared_row_blocks + routed_row_blocks}, tokens_per_expert.options());
-    at::Tensor d_x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
-    at::Tensor replayed_x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
-    at::Tensor replayed_gate_up_ready = at::zeros({routed_row_blocks * intermediate_dim_col_blocks}, tokens_per_expert.options());
-    at::Tensor replayed_hidden_ready = at::zeros({routed_row_blocks}, tokens_per_expert.options());
-    at::Tensor routed_buffers_done = at::zeros({num_macrobatches}, tokens_per_expert.options());
-    at::Tensor router_weights_ready = at::zeros({num_macrobatches}, tokens_per_expert.options());
 
     globals_bwd g {
         .x_shared = kittens::py::tensor_to_gl<wgrad_bf16_gl>(x),
@@ -2879,6 +2943,105 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
         reinterpret_cast<uint16_t *>(d_w_routed_down.data_ptr<at::BFloat16>()),
         tokens_per_expert.data_ptr<int>(),
         elements_per_expert);
+}
+
+static __host__ __forceinline__ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                           at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                           at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+dispatch_mlp_swiglu_combine_bwd_bf16(
+    const at::Tensor &d_y_buffer,
+    const std::vector<int64_t> &d_y_buffer_ptrs,
+    const at::Tensor &d_x_routed_buffer,
+    const std::vector<int64_t> &d_x_routed_buffer_ptrs,
+    const at::Tensor &router_weight_buffer,
+    const std::vector<int64_t> &router_weight_buffer_ptrs,
+    const at::Tensor &d_router_weight_buffer,
+    const std::vector<int64_t> &d_router_weight_buffer_ptrs,
+    const at::Tensor &w_shared_gate,
+    const at::Tensor &w_routed_gate,
+    const at::Tensor &w_shared_up,
+    const at::Tensor &w_routed_up,
+    const at::Tensor &w_shared_down,
+    const at::Tensor &w_routed_down,
+    const at::Tensor &x_routed,
+    const at::Tensor &gate_shared,
+    const at::Tensor &gate_routed,
+    const at::Tensor &up_shared,
+    const at::Tensor &up_routed,
+    const at::Tensor &hidden_shared,
+    const at::Tensor &hidden_routed,
+    const at::Tensor &x,
+    const std::vector<int64_t> &x_ptrs,
+    const at::Tensor &schedule_peer_rank,
+    const at::Tensor &schedule_peer_token_idx,
+    const at::Tensor &num_tokens,
+    const at::Tensor &tokens_per_expert,
+    int topk,
+    int num_comm_sms,
+    int macrobatch_size,
+    int minibatch_size
+) {
+    const int num_local_tokens = x.size(0);
+    const int schedule_capacity = schedule_peer_rank.size(0);
+    const int hidden_dim = x.size(1);
+    const int shared_intermediate_dim = w_shared_gate.size(0);
+    const int routed_intermediate_dim = w_routed_gate.size(1);
+    const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
+    const int num_macrobatches = (schedule_capacity + macrobatch_size - 1) / macrobatch_size;
+    const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
+    const int routed_row_blocks = schedule_capacity / config::MLP_Mb;
+    const int shared_intermediate_dim_col_blocks = shared_intermediate_dim / config::MLP_Nb;
+    const int routed_intermediate_dim_col_blocks = routed_intermediate_dim / config::MLP_Nb;
+
+    at::Tensor router_weights = at::empty({macrobatch_size}, router_weight_buffer.options());
+    at::Tensor d_router_weight_partials = at::empty(
+        {macrobatch_size, routed_intermediate_dim / config::SWIGLU_Nb}, router_weight_buffer.options());
+    at::Tensor d_y_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_hidden_shared = at::empty({num_local_tokens, shared_intermediate_dim}, d_y_buffer.options());
+    at::Tensor d_hidden_routed = at::empty({macrobatch_size, routed_intermediate_dim}, d_y_buffer.options());
+    at::Tensor d_gate_shared = at::empty_like(d_hidden_shared);
+    at::Tensor d_gate_routed = at::empty_like(d_hidden_routed);
+    at::Tensor d_up_shared = at::empty_like(d_hidden_shared);
+    at::Tensor d_up_routed = at::empty_like(d_hidden_routed);
+    at::Tensor d_x_shared = at::empty({num_local_tokens, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_x_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_w_shared_gate = at::empty({shared_intermediate_dim, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_w_routed_gate = at::empty(w_routed_gate.sizes(), w_routed_gate.options());
+    at::Tensor d_w_shared_up = at::empty({shared_intermediate_dim, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_w_routed_up = at::empty(w_routed_up.sizes(), w_routed_up.options());
+    at::Tensor d_w_shared_down = at::empty({hidden_dim, shared_intermediate_dim}, d_y_buffer.options());
+    at::Tensor d_w_routed_down = at::empty(w_routed_down.sizes(), w_routed_down.options());
+    at::Tensor d_y_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
+    at::Tensor d_hidden_ready = at::zeros(
+        {shared_row_blocks * shared_intermediate_dim_col_blocks + routed_row_blocks * routed_intermediate_dim_col_blocks},
+        tokens_per_expert.options());
+    at::Tensor d_gate_up_ready = at::zeros({shared_row_blocks + routed_row_blocks}, tokens_per_expert.options());
+    at::Tensor d_x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
+    at::Tensor replayed_x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
+    at::Tensor replayed_gate_up_ready = at::zeros(
+        {routed_row_blocks * routed_intermediate_dim_col_blocks}, tokens_per_expert.options());
+    at::Tensor replayed_hidden_ready = at::zeros({routed_row_blocks}, tokens_per_expert.options());
+    at::Tensor routed_buffers_done = at::zeros({num_macrobatches}, tokens_per_expert.options());
+    at::Tensor router_weights_ready = at::zeros({num_macrobatches}, tokens_per_expert.options());
+
+    dispatch_mlp_swiglu_combine_bwd_bf16_out(
+        d_y_buffer, d_y_buffer_ptrs, d_x_routed_buffer, d_x_routed_buffer_ptrs,
+        router_weight_buffer, router_weight_buffer_ptrs,
+        d_router_weight_buffer, d_router_weight_buffer_ptrs,
+        w_shared_gate, w_routed_gate, w_shared_up, w_routed_up,
+        w_shared_down, w_routed_down,
+        x_routed, gate_shared, gate_routed, up_shared, up_routed,
+        hidden_shared, hidden_routed, x, x_ptrs,
+        schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
+        topk, num_comm_sms, macrobatch_size, minibatch_size,
+        router_weights, d_router_weight_partials, d_y_routed,
+        d_hidden_shared, d_hidden_routed, d_gate_shared, d_gate_routed,
+        d_up_shared, d_up_routed, d_x_shared, d_x_routed,
+        d_w_shared_gate, d_w_routed_gate, d_w_shared_up, d_w_routed_up,
+        d_w_shared_down, d_w_routed_down,
+        d_y_routed_ready, d_hidden_ready, d_gate_up_ready, d_x_routed_ready,
+        replayed_x_routed_ready, replayed_gate_up_ready, replayed_hidden_ready,
+        routed_buffers_done, router_weights_ready);
     return {d_x_shared, d_x_routed, d_gate_shared, d_gate_routed, d_up_shared, d_up_routed,
             d_hidden_shared, d_hidden_routed, d_y_routed,
             d_w_shared_gate, d_w_routed_gate, d_w_shared_up, d_w_routed_up, d_w_shared_down, d_w_routed_down};

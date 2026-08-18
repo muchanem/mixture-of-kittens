@@ -58,6 +58,7 @@ def generate_inputs(
     num_local_tokens: int,
     hidden_dim: int,
     intermediate_dim: int,
+    shared_intermediate_dim: int | None = None,
 ) -> tuple[
     torch.Tensor,  # x
     torch.Tensor,  # topk_experts
@@ -71,15 +72,17 @@ def generate_inputs(
     torch.Tensor,  # d_output
 ]:
     generator = torch.Generator(device=device).manual_seed(1234 + rank)
+    if shared_intermediate_dim is None:
+        shared_intermediate_dim = intermediate_dim
 
     router_logits = torch.randn(num_local_tokens, num_experts, generator=generator, device=device)
     topk_values, topk_experts = torch.topk(router_logits, topk, dim=1)
     router_weights = torch.softmax(topk_values.float(), dim=-1)
 
     x = torch.randn(num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16)
-    w_shared_gate = torch.randn(intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
-    w_shared_up = torch.randn(intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
-    w_shared_down = torch.randn(hidden_dim, intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * intermediate_dim**-0.5
+    w_shared_gate = torch.randn(shared_intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    w_shared_up = torch.randn(shared_intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    w_shared_down = torch.randn(hidden_dim, shared_intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * shared_intermediate_dim**-0.5
     w_routed_gate = torch.randn(num_local_experts, intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
     w_routed_up = torch.randn(num_local_experts, intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
     w_routed_down = torch.randn(num_local_experts, hidden_dim, intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * intermediate_dim**-0.5

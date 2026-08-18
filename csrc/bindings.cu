@@ -2,6 +2,7 @@
 #include "mxfp8.cuh"
 #include "scheduler.cuh"
 #include "utils.cuh"
+#include "ffi_adapter.cuh"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("all_gather_top_experts", &utils::all_gather_top_experts::entrypoint, "",
@@ -75,4 +76,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("y_shared"), pybind11::arg("combine_buffer"), pybind11::arg("topk_weights"));
     m.def("bwd_epilogue", &utils::bwd_epilogue, "",
           pybind11::arg("d_x_shared"), pybind11::arg("d_x_routed_buffer"));
+    m.def("levanter_mok_ffi_abi_version", []() { return levanter_mok_ffi_abi_version(); });
+    m.def("levanter_mok_bf16_forward", []() {
+        return pybind11::capsule(reinterpret_cast<void *>(levanter_mok_bf16_forward));
+    });
+    m.def("levanter_mok_bf16_backward", []() {
+        return pybind11::capsule(reinterpret_cast<void *>(levanter_mok_bf16_backward));
+    });
+    m.def("levanter_mok_bf16_forward_scratch_bytes_v1",
+          &levanter_mok_ffi::forward_scratch_bytes_v1,
+          pybind11::arg("num_local_tokens"), pybind11::arg("hidden_size"),
+          pybind11::arg("topk"), pybind11::arg("num_local_experts"),
+          pybind11::arg("routed_intermediate_size"), pybind11::arg("shared_intermediate_size"),
+          pybind11::arg("world_size"), pybind11::arg("macrobatch_size"),
+          pybind11::arg("minibatch_size"), pybind11::arg("schedule_capacity"));
+    m.def("levanter_mok_bf16_backward_scratch_bytes_v1",
+          &levanter_mok_ffi::backward_scratch_bytes_v1,
+          pybind11::arg("num_local_tokens"), pybind11::arg("hidden_size"),
+          pybind11::arg("topk"), pybind11::arg("num_local_experts"),
+          pybind11::arg("routed_intermediate_size"), pybind11::arg("shared_intermediate_size"),
+          pybind11::arg("world_size"), pybind11::arg("macrobatch_size"),
+          pybind11::arg("minibatch_size"), pybind11::arg("schedule_capacity"));
+    m.def("levanter_mok_register_workspace_v1", &levanter_mok_ffi::register_workspace_v1,
+          pybind11::arg("workspace_id"), pybind11::arg("workspace"), pybind11::arg("config"));
+    m.def("levanter_mok_close_workspace_v1", &levanter_mok_ffi::close_workspace_v1,
+          pybind11::arg("workspace_id"));
 }
