@@ -384,6 +384,7 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    x_shared: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -398,16 +399,16 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
     """Runs the fused BF16 MoE forward pass.
 
     Inputs:
-        x:                       bfloat16 [num_local_tokens, hidden_size]
+        x:                       bfloat16 [num_local_tokens, routed_size]
         x_ptrs:                  list[int] [ep_size]
-        combine_buffer:          bfloat16 [num_local_tokens * topk, hidden_size]
+        combine_buffer:          bfloat16 [num_local_tokens * topk, routed_size]
         combine_buffer_ptrs:     list[int] [ep_size]
-        w_shared_gate:           bfloat16 [shared_intermediate_size, hidden_size]
-        w_routed_gate:           bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
-        w_shared_up:             bfloat16 [shared_intermediate_size, hidden_size]
-        w_routed_up:             bfloat16 [num_local_experts, routed_intermediate_size, hidden_size]
-        w_shared_down:           bfloat16 [hidden_size, shared_intermediate_size]
-        w_routed_down:           bfloat16 [num_local_experts, hidden_size, routed_intermediate_size]
+        w_shared_gate:           bfloat16 [shared_intermediate_size, shared_size]
+        w_routed_gate:           bfloat16 [num_local_experts, routed_intermediate_size, routed_size]
+        w_shared_up:             bfloat16 [shared_intermediate_size, shared_size]
+        w_routed_up:             bfloat16 [num_local_experts, routed_intermediate_size, routed_size]
+        w_shared_down:           bfloat16 [shared_size, shared_intermediate_size]
+        w_routed_down:           bfloat16 [num_local_experts, routed_size, routed_intermediate_size]
         schedule_peer_rank:      int32 [schedule_capacity]
         schedule_peer_token_idx: int32 [schedule_capacity]
         num_tokens:              int32 [1]
@@ -416,27 +417,39 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
         num_comm_sms:            int
         macrobatch_size:         int
         minibatch_size:          int
+        x_shared:                bfloat16 [num_local_tokens, shared_size] or None
+
+    `x` is the routed path: it is what the dispatch sends and what the routed experts consume.
+    `x_shared` is what the fused shared experts read. A latent projection narrows the routed path
+    below the shared one, so the two differ; passing None keeps both on `x`.
 
     Outputs:
-        x_routed:      bfloat16 [macrobatch_size, hidden_size]
+        x_routed:      bfloat16 [macrobatch_size, routed_size]
         gate_shared:   bfloat16 [num_local_tokens, shared_intermediate_size]
         gate_routed:   bfloat16 [macrobatch_size, routed_intermediate_size]
         up_shared:     bfloat16 [num_local_tokens, shared_intermediate_size]
         up_routed:     bfloat16 [macrobatch_size, routed_intermediate_size]
         hidden_shared: bfloat16 [num_local_tokens, shared_intermediate_size]
         hidden_routed: bfloat16 [macrobatch_size, routed_intermediate_size]
-        y_shared:      bfloat16 [num_local_tokens, hidden_size]
-        y_routed:      bfloat16 [macrobatch_size, hidden_size]
+        y_shared:      bfloat16 [num_local_tokens, shared_size]
+        y_routed:      bfloat16 [macrobatch_size, routed_size]
     """
     if x.ndim != 2:
-        raise ValueError("x must have shape (num_local_tokens, hidden_size)")
-    num_local_tokens, hidden_size = x.shape
+        raise ValueError("x must have shape (num_local_tokens, routed_size)")
+    num_local_tokens, routed_size = x.shape
+    if x_shared is None:
+        x_shared = x
+    if x_shared.ndim != 2 or x_shared.shape[0] != num_local_tokens:
+        raise ValueError("x_shared must have shape (num_local_tokens, shared_size)")
+    shared_size = x_shared.shape[1]
     if num_local_tokens < 512 or num_local_tokens % 256 != 0:
         raise ValueError("num_local_tokens must be at least 512 and divisible by 256")
-    if hidden_size <= 0 or hidden_size % 256 != 0:
-        raise ValueError("hidden_size must be positive and divisible by 256")
-    if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
-        raise ValueError("w_shared_gate must have shape (shared_intermediate_size, hidden_size)")
+    if routed_size <= 0 or routed_size % 256 != 0:
+        raise ValueError("routed_size must be positive and divisible by 256")
+    if shared_size <= 0 or shared_size % 256 != 0:
+        raise ValueError("shared_size must be positive and divisible by 256")
+    if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != shared_size:
+        raise ValueError("w_shared_gate must have shape (shared_intermediate_size, shared_size)")
     shared_intermediate_size = w_shared_gate.shape[0]
     if shared_intermediate_size <= 0 or shared_intermediate_size % 256 != 0:
         raise ValueError("shared_intermediate_size must be positive and divisible by 256")
@@ -473,24 +486,24 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
     if schedule_capacity % 256 != 0:
         raise ValueError("schedule_capacity must be divisible by 256")
     expected_shapes = (
-        ("combine_buffer", combine_buffer, (num_local_tokens * topk, hidden_size)),
-        ("w_shared_gate", w_shared_gate, (shared_intermediate_size, hidden_size)),
+        ("combine_buffer", combine_buffer, (num_local_tokens * topk, routed_size)),
+        ("w_shared_gate", w_shared_gate, (shared_intermediate_size, shared_size)),
         (
             "w_routed_gate",
             w_routed_gate,
-            (num_local_experts, routed_intermediate_size, hidden_size),
+            (num_local_experts, routed_intermediate_size, routed_size),
         ),
-        ("w_shared_up", w_shared_up, (shared_intermediate_size, hidden_size)),
+        ("w_shared_up", w_shared_up, (shared_intermediate_size, shared_size)),
         (
             "w_routed_up",
             w_routed_up,
-            (num_local_experts, routed_intermediate_size, hidden_size),
+            (num_local_experts, routed_intermediate_size, routed_size),
         ),
-        ("w_shared_down", w_shared_down, (hidden_size, shared_intermediate_size)),
+        ("w_shared_down", w_shared_down, (shared_size, shared_intermediate_size)),
         (
             "w_routed_down",
             w_routed_down,
-            (num_local_experts, hidden_size, routed_intermediate_size),
+            (num_local_experts, routed_size, routed_intermediate_size),
         ),
         ("schedule_peer_token_idx", schedule_peer_token_idx, (schedule_capacity,)),
         ("num_tokens", num_tokens, (1,)),
@@ -520,7 +533,7 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
         w_shared_gate, w_routed_gate, w_shared_up, w_routed_up,
         w_shared_down, w_routed_down,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared,
     )
 
 
@@ -850,6 +863,8 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    x_shared: torch.Tensor | None = None,
+    d_y_shared: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -870,7 +885,7 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     """Runs the fused BF16 MoE backward pass.
 
     Inputs:
-        d_y_buffer:                    bfloat16 [num_local_tokens, hidden_size]
+        d_y_buffer:                    bfloat16 [num_local_tokens, routed_size]
         d_y_buffer_ptrs:               list[int] [ep_size]
         d_x_routed_buffer:             bfloat16 [num_local_tokens * topk, hidden_size]
         d_x_routed_buffer_ptrs:        list[int] [ep_size]
@@ -901,6 +916,11 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
         num_comm_sms:                  int
         macrobatch_size:               int
         minibatch_size:                int
+        x_shared:                      bfloat16 [num_local_tokens, shared_size] or None
+        d_y_shared:                    bfloat16 [num_local_tokens, shared_size] or None
+
+    `x`/`d_y_buffer` are the routed path, which a latent projection narrows; `x_shared` and
+    `d_y_shared` are what the fused shared experts see. None keeps both paths on one width.
 
     Outputs:
         d_x_shared:      bfloat16 [num_local_tokens, hidden_size]
@@ -921,13 +941,22 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     """
     if x.ndim != 2:
         raise ValueError("x must have shape (num_local_tokens, hidden_size)")
-    num_local_tokens, hidden_size = x.shape
+    num_local_tokens, routed_size = x.shape
+    if x_shared is None:
+        x_shared = x
+    if d_y_shared is None:
+        d_y_shared = d_y_buffer
+    if x_shared.ndim != 2 or x_shared.shape[0] != num_local_tokens:
+        raise ValueError("x_shared must have shape (num_local_tokens, shared_size)")
+    shared_size = x_shared.shape[1]
     if num_local_tokens < 512 or num_local_tokens % 256 != 0:
         raise ValueError("num_local_tokens must be at least 512 and divisible by 256")
-    if hidden_size <= 0 or hidden_size % 256 != 0:
-        raise ValueError("hidden_size must be positive and divisible by 256")
-    if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
-        raise ValueError("w_shared_gate must have shape (shared_intermediate_size, hidden_size)")
+    if routed_size <= 0 or routed_size % 256 != 0:
+        raise ValueError("routed_size must be positive and divisible by 256")
+    if shared_size <= 0 or shared_size % 256 != 0:
+        raise ValueError("shared_size must be positive and divisible by 256")
+    if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != shared_size:
+        raise ValueError("w_shared_gate must have shape (shared_intermediate_size, shared_size)")
     shared_intermediate_size = w_shared_gate.shape[0]
     if shared_intermediate_size <= 0 or shared_intermediate_size % 256 != 0:
         raise ValueError("shared_intermediate_size must be positive and divisible by 256")
@@ -972,29 +1001,31 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     if schedule_capacity % 256 != 0:
         raise ValueError("schedule_capacity must be divisible by 256")
     expected_shapes = (
-        ("d_y_buffer", d_y_buffer, (num_local_tokens, hidden_size)),
-        ("d_x_routed_buffer", d_x_routed_buffer, (num_local_tokens * topk, hidden_size)),
+        ("d_y_buffer", d_y_buffer, (num_local_tokens, routed_size)),
+        ("d_y_shared", d_y_shared, (num_local_tokens, shared_size)),
+        ("x_shared", x_shared, (num_local_tokens, shared_size)),
+        ("d_x_routed_buffer", d_x_routed_buffer, (num_local_tokens * topk, routed_size)),
         ("router_weight_buffer", router_weight_buffer, (num_local_tokens, topk)),
         ("d_router_weight_buffer", d_router_weight_buffer, (num_local_tokens, topk)),
-        ("w_shared_gate", w_shared_gate, (shared_intermediate_size, hidden_size)),
+        ("w_shared_gate", w_shared_gate, (shared_intermediate_size, shared_size)),
         (
             "w_routed_gate",
             w_routed_gate,
-            (num_local_experts, routed_intermediate_size, hidden_size),
+            (num_local_experts, routed_intermediate_size, routed_size),
         ),
-        ("w_shared_up", w_shared_up, (shared_intermediate_size, hidden_size)),
+        ("w_shared_up", w_shared_up, (shared_intermediate_size, shared_size)),
         (
             "w_routed_up",
             w_routed_up,
-            (num_local_experts, routed_intermediate_size, hidden_size),
+            (num_local_experts, routed_intermediate_size, routed_size),
         ),
-        ("w_shared_down", w_shared_down, (hidden_size, shared_intermediate_size)),
+        ("w_shared_down", w_shared_down, (shared_size, shared_intermediate_size)),
         (
             "w_routed_down",
             w_routed_down,
-            (num_local_experts, hidden_size, routed_intermediate_size),
+            (num_local_experts, routed_size, routed_intermediate_size),
         ),
-        ("x_routed", x_routed, (macrobatch_size, hidden_size)),
+        ("x_routed", x_routed, (macrobatch_size, routed_size)),
         ("gate_shared", gate_shared, (num_local_tokens, shared_intermediate_size)),
         ("gate_routed", gate_routed, (macrobatch_size, routed_intermediate_size)),
         ("up_shared", up_shared, (num_local_tokens, shared_intermediate_size)),
@@ -1024,7 +1055,7 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
         hidden_shared, hidden_routed,
         x, x_ptrs,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared, d_y_shared,
     )
 
 

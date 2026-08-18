@@ -1960,9 +1960,13 @@ static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_fwd_bf16_out(
     const at::Tensor &gate_up_tile_ready,
     const at::Tensor &hidden_row_block_ready,
     const at::Tensor &y_routed_ready,
-    const at::Tensor &y_routed_done
+    const at::Tensor &y_routed_done,
+    // The tokens the shared experts consume. `x` is the routed path's symmetric buffer, which
+    // a latent projection narrows below this; undefined keeps both paths on `x`.
+    const at::Tensor &x_shared_or_undefined = at::Tensor()
 ) {
     static_assert(!USE_MXFP8);
+    const at::Tensor &x_shared = x_shared_or_undefined.defined() ? x_shared_or_undefined : x;
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int hidden_dim = x.size(1);
@@ -1983,7 +1987,7 @@ static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_fwd_bf16_out(
     }
 
     globals_fwd g {
-        .x_shared = kittens::py::tensor_to_gl<mlp_bf16_gl>(x),
+        .x_shared = kittens::py::tensor_to_gl<mlp_bf16_gl>(x_shared),
         .x_fp8_routed = kittens::py::tensor_to_gl<routed_activation_gl>(x_routed),
         .x_sc_routed = {},
         .x_fp8_t_routed = kittens::py::tensor_to_gl<routed_transposed_gl>(x_routed),
@@ -2052,11 +2056,14 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
     int topk,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    const at::Tensor &x_shared_or_undefined = at::Tensor()
 ) {
+    // Without an explicit shared input both paths read `x`, which is the pre-latent behaviour.
+    const at::Tensor &x_shared = x_shared_or_undefined.defined() ? x_shared_or_undefined : x;
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
-    const int hidden_dim = x.size(1);
+    const int routed_dim = x.size(1);
     const int shared_intermediate_dim = w_shared_gate.size(0);
     const int routed_intermediate_dim = w_routed_gate.size(1);
     const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
@@ -2066,14 +2073,14 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
     const int shared_gate_up_tasks = shared_row_blocks * (shared_intermediate_dim / config::MLP_Nb);
     const int routed_gate_up_tasks = routed_row_blocks * (routed_intermediate_dim / config::MLP_Nb);
 
-    at::Tensor x_routed = at::empty({macrobatch_size, hidden_dim}, x.options());
+    at::Tensor x_routed = at::empty({macrobatch_size, routed_dim}, x.options());
     at::Tensor gate_shared = at::empty({num_local_tokens, shared_intermediate_dim}, x.options());
     at::Tensor gate_routed = at::empty({macrobatch_size, routed_intermediate_dim}, x.options());
     at::Tensor up_shared = at::empty({num_local_tokens, shared_intermediate_dim}, x.options());
     at::Tensor up_routed = at::empty({macrobatch_size, routed_intermediate_dim}, x.options());
     at::Tensor hidden_shared = at::empty({num_local_tokens, shared_intermediate_dim}, x.options());
     at::Tensor hidden_routed = at::empty({macrobatch_size, routed_intermediate_dim}, x.options());
-    at::Tensor y_shared = at::empty_like(x);
+    at::Tensor y_shared = at::empty_like(x_shared);
     at::Tensor y_routed = at::empty_like(x_routed);
     at::Tensor x_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
     at::Tensor gate_up_tile_ready = at::zeros({shared_gate_up_tasks + routed_gate_up_tasks}, tokens_per_expert.options());
@@ -2090,7 +2097,7 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
         x_routed, gate_shared, gate_routed, up_shared, up_routed,
         hidden_shared, hidden_routed, y_shared, y_routed,
         x_routed_ready, gate_up_tile_ready, hidden_row_block_ready,
-        y_routed_ready, y_routed_done);
+        y_routed_ready, y_routed_done, x_shared);
     return {x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, y_shared, y_routed};
 }
 
@@ -2823,9 +2830,16 @@ static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_bf16_out(
     const at::Tensor &replayed_gate_up_ready,
     const at::Tensor &replayed_hidden_ready,
     const at::Tensor &routed_buffers_done,
-    const at::Tensor &router_weights_ready
+    const at::Tensor &router_weights_ready,
+    // The forward tokens and the output gradient the shared experts see. Both stay at the shared
+    // width, which a latent projection leaves above the routed path's; undefined keeps one width.
+    const at::Tensor &x_shared_or_undefined = at::Tensor(),
+    const at::Tensor &d_y_shared_or_undefined = at::Tensor()
 ) {
     static_assert(!USE_MXFP8);
+    const at::Tensor &x_shared = x_shared_or_undefined.defined() ? x_shared_or_undefined : x;
+    const at::Tensor &d_y_shared_in =
+        d_y_shared_or_undefined.defined() ? d_y_shared_or_undefined : d_y_buffer;
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int hidden_dim = x.size(1);
@@ -2853,7 +2867,7 @@ static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_bf16_out(
     }
 
     globals_bwd g {
-        .x_shared = kittens::py::tensor_to_gl<wgrad_bf16_gl>(x),
+        .x_shared = kittens::py::tensor_to_gl<wgrad_bf16_gl>(x_shared),
         .x_fp8_routed = kittens::py::tensor_to_gl<routed_activation_gl>(x_routed),
         .x_sc_routed = {},
         .x_fp8_t_routed = kittens::py::tensor_to_gl<routed_transposed_gl>(x_routed),
@@ -2871,7 +2885,7 @@ static __host__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_bf16_out(
         .hidden_sc_routed = {},
         .hidden_fp8_t_routed = kittens::py::tensor_to_gl<routed_transposed_gl>(hidden_routed),
         .hidden_sc_t_routed = {},
-        .d_y_shared = kittens::py::tensor_to_gl<mlp_bf16_gl>(d_y_buffer),
+        .d_y_shared = kittens::py::tensor_to_gl<mlp_bf16_gl>(d_y_shared_in),
         .d_y_fp8_routed = kittens::py::tensor_to_gl<routed_activation_gl>(d_y_routed),
         .d_y_sc_routed = {},
         .d_y_fp8_t_routed = kittens::py::tensor_to_gl<routed_transposed_gl>(d_y_routed),
@@ -2979,11 +2993,18 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
     int topk,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    const at::Tensor &x_shared_or_undefined = at::Tensor(),
+    const at::Tensor &d_y_shared_or_undefined = at::Tensor()
 ) {
+    // Without explicit shared inputs the paths share one width, which is the pre-latent case.
+    const at::Tensor &x_shared = x_shared_or_undefined.defined() ? x_shared_or_undefined : x;
+    const at::Tensor &d_y_shared_in =
+        d_y_shared_or_undefined.defined() ? d_y_shared_or_undefined : d_y_buffer;
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
-    const int hidden_dim = x.size(1);
+    const int routed_dim = x.size(1);
+    const int shared_dim = x_shared.size(1);
     const int shared_intermediate_dim = w_shared_gate.size(0);
     const int routed_intermediate_dim = w_routed_gate.size(1);
     const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
@@ -2996,20 +3017,20 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
     at::Tensor router_weights = at::empty({macrobatch_size}, router_weight_buffer.options());
     at::Tensor d_router_weight_partials = at::empty(
         {macrobatch_size, routed_intermediate_dim / config::SWIGLU_Nb}, router_weight_buffer.options());
-    at::Tensor d_y_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_y_routed = at::empty({macrobatch_size, routed_dim}, d_y_buffer.options());
     at::Tensor d_hidden_shared = at::empty({num_local_tokens, shared_intermediate_dim}, d_y_buffer.options());
     at::Tensor d_hidden_routed = at::empty({macrobatch_size, routed_intermediate_dim}, d_y_buffer.options());
     at::Tensor d_gate_shared = at::empty_like(d_hidden_shared);
     at::Tensor d_gate_routed = at::empty_like(d_hidden_routed);
     at::Tensor d_up_shared = at::empty_like(d_hidden_shared);
     at::Tensor d_up_routed = at::empty_like(d_hidden_routed);
-    at::Tensor d_x_shared = at::empty({num_local_tokens, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_x_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_w_shared_gate = at::empty({shared_intermediate_dim, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_x_shared = at::empty({num_local_tokens, shared_dim}, d_y_buffer.options());
+    at::Tensor d_x_routed = at::empty({macrobatch_size, routed_dim}, d_y_buffer.options());
+    at::Tensor d_w_shared_gate = at::empty({shared_intermediate_dim, shared_dim}, d_y_buffer.options());
     at::Tensor d_w_routed_gate = at::empty(w_routed_gate.sizes(), w_routed_gate.options());
-    at::Tensor d_w_shared_up = at::empty({shared_intermediate_dim, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_w_shared_up = at::empty({shared_intermediate_dim, shared_dim}, d_y_buffer.options());
     at::Tensor d_w_routed_up = at::empty(w_routed_up.sizes(), w_routed_up.options());
-    at::Tensor d_w_shared_down = at::empty({hidden_dim, shared_intermediate_dim}, d_y_buffer.options());
+    at::Tensor d_w_shared_down = at::empty({shared_dim, shared_intermediate_dim}, d_y_buffer.options());
     at::Tensor d_w_routed_down = at::empty(w_routed_down.sizes(), w_routed_down.options());
     at::Tensor d_y_routed_ready = at::zeros({num_global_minibatches}, tokens_per_expert.options());
     at::Tensor d_hidden_ready = at::zeros(
@@ -3041,7 +3062,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
         d_w_shared_down, d_w_routed_down,
         d_y_routed_ready, d_hidden_ready, d_gate_up_ready, d_x_routed_ready,
         replayed_x_routed_ready, replayed_gate_up_ready, replayed_hidden_ready,
-        routed_buffers_done, router_weights_ready);
+        routed_buffers_done, router_weights_ready, x_shared, d_y_shared_in);
     return {d_x_shared, d_x_routed, d_gate_shared, d_gate_routed, d_up_shared, d_up_routed,
             d_hidden_shared, d_hidden_routed, d_y_routed,
             d_w_shared_gate, d_w_routed_gate, d_w_shared_up, d_w_routed_up, d_w_shared_down, d_w_routed_down};
@@ -3151,7 +3172,8 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
     int topk,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    const at::Tensor &x_shared = at::Tensor()
 ) {
     const int num_devices = static_cast<int>(x_ptrs.size());
     switch (num_devices) {
@@ -3160,31 +3182,31 @@ dispatch_mlp_swiglu_combine_fwd_bf16(
                 x, x_ptrs, combine_buffer, combine_buffer_ptrs,
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared);
         case 8:
             return dispatch_mlp_swiglu_combiner<8, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_fwd_bf16(
                 x, x_ptrs, combine_buffer, combine_buffer_ptrs,
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared);
         case 16:
             return dispatch_mlp_swiglu_combiner<16, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_fwd_bf16(
                 x, x_ptrs, combine_buffer, combine_buffer_ptrs,
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared);
         case 32:
             return dispatch_mlp_swiglu_combiner<32, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_fwd_bf16(
                 x, x_ptrs, combine_buffer, combine_buffer_ptrs,
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared);
         case 64:
             return dispatch_mlp_swiglu_combiner<64, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_fwd_bf16(
                 x, x_ptrs, combine_buffer, combine_buffer_ptrs,
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared);
         default:
             throw std::runtime_error("MoK: dispatch_mlp_swiglu_combine_fwd_bf16 unsupported num_devices=" +
                                      std::to_string(num_devices) + " (supported: 4, 8, 16, 32, 64)");
@@ -3372,7 +3394,9 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
     int topk,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    const at::Tensor &x_shared = at::Tensor(),
+    const at::Tensor &d_y_shared = at::Tensor()
 ) {
     const int num_devices = static_cast<int>(x_ptrs.size());
     switch (num_devices) {
@@ -3383,7 +3407,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, x, x_ptrs,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared, d_y_shared);
         case 8:
             return dispatch_mlp_swiglu_combiner<8, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_bwd_bf16(
                 d_y_buffer, d_y_buffer_ptrs, d_x_routed_buffer, d_x_routed_buffer_ptrs,
@@ -3391,7 +3415,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, x, x_ptrs,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared, d_y_shared);
         case 16:
             return dispatch_mlp_swiglu_combiner<16, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_bwd_bf16(
                 d_y_buffer, d_y_buffer_ptrs, d_x_routed_buffer, d_x_routed_buffer_ptrs,
@@ -3399,7 +3423,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, x, x_ptrs,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared, d_y_shared);
         case 32:
             return dispatch_mlp_swiglu_combiner<32, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_bwd_bf16(
                 d_y_buffer, d_y_buffer_ptrs, d_x_routed_buffer, d_x_routed_buffer_ptrs,
@@ -3407,7 +3431,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, x, x_ptrs,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared, d_y_shared);
         case 64:
             return dispatch_mlp_swiglu_combiner<64, utils::RoutedPrecision::BF16>::dispatch_mlp_swiglu_combine_bwd_bf16(
                 d_y_buffer, d_y_buffer_ptrs, d_x_routed_buffer, d_x_routed_buffer_ptrs,
@@ -3415,7 +3439,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
                 w_shared_gate, w_routed_gate, w_shared_up, w_routed_up, w_shared_down, w_routed_down,
                 x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, x, x_ptrs,
                 schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-                topk, num_comm_sms, macrobatch_size, minibatch_size);
+                topk, num_comm_sms, macrobatch_size, minibatch_size, x_shared, d_y_shared);
         default:
             throw std::runtime_error("MoK: dispatch_mlp_swiglu_combine_bwd_bf16 unsupported num_devices=" +
                                      std::to_string(num_devices) + " (supported: 4, 8, 16, 32, 64)");

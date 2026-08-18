@@ -1537,8 +1537,10 @@ def test_supported_shape_alignment(
         (256, 0),
     ):
         with pytest.raises(
+            # The routed and shared paths carry their own token widths, so the rejection names
+            # whichever one is misaligned rather than a single `hidden_size`.
             ValueError,
-            match="hidden_size|intermediate_size",
+            match="hidden_size|routed_size|shared_size|intermediate_size",
         ):
             run_shape(
                 hidden_size,

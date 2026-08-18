@@ -133,6 +133,7 @@ def _dispatch_mlp_swiglu_combine_fwd_bf16_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    x_shared: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor, torch.Tensor,
@@ -140,19 +141,22 @@ def _dispatch_mlp_swiglu_combine_fwd_bf16_fake(
     torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor,
 ]:
-    num_local_tokens, hidden_size = x.shape
+    # `x` is the routed path; `x_shared` is what the fused shared experts read. A latent
+    # projection narrows the former below the latter, and None means they share one width.
+    num_local_tokens, routed_size = x.shape
+    shared_shape = x.shape if x_shared is None else x_shared.shape
     shared_intermediate_size = w_shared_gate.shape[0]
     routed_intermediate_size = w_routed_gate.shape[1]
     return (
-        x.new_empty((macrobatch_size, hidden_size)),
+        x.new_empty((macrobatch_size, routed_size)),
         x.new_empty((num_local_tokens, shared_intermediate_size)),
         x.new_empty((macrobatch_size, routed_intermediate_size)),
         x.new_empty((num_local_tokens, shared_intermediate_size)),
         x.new_empty((macrobatch_size, routed_intermediate_size)),
         x.new_empty((num_local_tokens, shared_intermediate_size)),
         x.new_empty((macrobatch_size, routed_intermediate_size)),
-        x.new_empty(x.shape),
-        x.new_empty((macrobatch_size, hidden_size)),
+        x.new_empty(shared_shape),
+        x.new_empty((macrobatch_size, routed_size)),
     )
 
 
@@ -268,6 +272,8 @@ def _dispatch_mlp_swiglu_combine_bwd_bf16_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    x_shared: torch.Tensor | None = None,
+    d_y_shared: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor,
@@ -278,26 +284,29 @@ def _dispatch_mlp_swiglu_combine_bwd_bf16_fake(
     torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor,
 ]:
-    num_local_tokens, hidden_size = x.shape
+    # The shared path keeps the full token width; the routed path is what a latent projection
+    # narrows. None means the two coincide, which is every pre-latent caller.
+    num_local_tokens, routed_size = x.shape
+    shared_size = routed_size if x_shared is None else x_shared.shape[1]
     num_local_experts = w_routed_gate.shape[0]
     shared_intermediate_size = w_shared_gate.shape[0]
     routed_intermediate_size = w_routed_gate.shape[1]
     return (
-        d_y_buffer.new_empty((num_local_tokens, hidden_size)),
-        d_y_buffer.new_empty((macrobatch_size, hidden_size)),
+        d_y_buffer.new_empty((num_local_tokens, shared_size)),
+        d_y_buffer.new_empty((macrobatch_size, routed_size)),
         d_y_buffer.new_empty((num_local_tokens, shared_intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, routed_intermediate_size)),
         d_y_buffer.new_empty((num_local_tokens, shared_intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, routed_intermediate_size)),
         d_y_buffer.new_empty((num_local_tokens, shared_intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, routed_intermediate_size)),
-        d_y_buffer.new_empty((macrobatch_size, hidden_size)),
-        d_y_buffer.new_empty((shared_intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_experts, routed_intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((shared_intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_experts, routed_intermediate_size, hidden_size)),
-        d_y_buffer.new_empty((hidden_size, shared_intermediate_size)),
-        d_y_buffer.new_empty((num_local_experts, hidden_size, routed_intermediate_size)),
+        d_y_buffer.new_empty((macrobatch_size, routed_size)),
+        d_y_buffer.new_empty((shared_intermediate_size, shared_size)),
+        d_y_buffer.new_empty((num_local_experts, routed_intermediate_size, routed_size)),
+        d_y_buffer.new_empty((shared_intermediate_size, shared_size)),
+        d_y_buffer.new_empty((num_local_experts, routed_intermediate_size, routed_size)),
+        d_y_buffer.new_empty((shared_size, shared_intermediate_size)),
+        d_y_buffer.new_empty((num_local_experts, routed_size, routed_intermediate_size)),
     )
 
 
