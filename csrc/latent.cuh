@@ -328,10 +328,14 @@ static __device__ __forceinline__ void rmsnorm_fwd_kernel(const rmsnorm_fwd_glob
         row_out[col] = __float2bfloat16_rn(__bfloat162float(row_in[col]) * inv_rms * g.weight[col]);
 }
 
-static __host__ inline at::Tensor rmsnorm_fwd(
+// `rstd` is supplied by the caller so that the XLA FFI adapter, whose result and scratch buffers are
+// all preallocated, can run this without an allocator. `rmsnorm_fwd` below is the allocating wrapper
+// the torch path keeps using.
+static __host__ inline void rmsnorm_fwd_out(
     const at::Tensor &out,
     const at::Tensor &p,
     const at::Tensor &weight,
+    const at::Tensor &rstd,
     double eps
 ) {
     TORCH_CHECK(p.dim() == 2 && out.dim() == 2, "latent_rmsnorm_fwd expects 2D activations");
@@ -340,10 +344,11 @@ static __host__ inline at::Tensor rmsnorm_fwd(
                 "latent_rmsnorm_fwd activations must be bfloat16");
     TORCH_CHECK(weight.dim() == 1 && weight.size(0) == p.size(1), "norm weight must be (cols,)");
     TORCH_CHECK(weight.scalar_type() == at::ScalarType::Float, "norm weight must be float32");
-    TORCH_CHECK(p.is_contiguous() && out.is_contiguous() && weight.is_contiguous(),
+    TORCH_CHECK(rstd.dim() == 1 && rstd.size(0) == p.size(0), "rstd must be (rows,)");
+    TORCH_CHECK(rstd.scalar_type() == at::ScalarType::Float, "rstd must be float32");
+    TORCH_CHECK(p.is_contiguous() && out.is_contiguous() && weight.is_contiguous() && rstd.is_contiguous(),
                 "latent_rmsnorm_fwd tensors must be contiguous");
 
-    at::Tensor rstd = at::empty({p.size(0)}, p.options().dtype(at::kFloat));
     rmsnorm_fwd_globals g {
         .p = reinterpret_cast<const bf16 *>(p.data_ptr()),
         .weight = weight.data_ptr<float>(),
@@ -354,6 +359,17 @@ static __host__ inline at::Tensor rmsnorm_fwd(
         .eps = static_cast<float>(eps),
     };
     kittens::py::launch_kernel<rmsnorm_config, rmsnorm_fwd_globals, rmsnorm_fwd_kernel>(g);
+}
+
+static __host__ inline at::Tensor rmsnorm_fwd(
+    const at::Tensor &out,
+    const at::Tensor &p,
+    const at::Tensor &weight,
+    double eps
+) {
+    TORCH_CHECK(p.dim() == 2, "latent_rmsnorm_fwd expects 2D activations");
+    at::Tensor rstd = at::empty({p.size(0)}, p.options().dtype(at::kFloat));
+    rmsnorm_fwd_out(out, p, weight, rstd, eps);
     return rstd;
 }
 
@@ -452,7 +468,13 @@ static __device__ __forceinline__ void rmsnorm_bwd_reduce_kernel(const rmsnorm_b
 
 static constexpr int RMSNORM_BWD_MAX_BLOCKS = 512;
 
-static __host__ inline std::tuple<at::Tensor, at::Tensor> rmsnorm_bwd(
+// As with `rmsnorm_fwd_out`, every output is caller-supplied so the allocator-free FFI path can call
+// it. `partials` must be exactly (min(rows, RMSNORM_BWD_MAX_BLOCKS), cols) float32: the block count
+// is what the kernel's grid uses, so a taller or shorter buffer is a silent overrun either way.
+static __host__ inline void rmsnorm_bwd_out(
+    const at::Tensor &d_p,
+    const at::Tensor &d_weight,
+    const at::Tensor &partials,
     const at::Tensor &d_routed,
     const at::Tensor &p,
     const at::Tensor &rstd,
@@ -476,9 +498,16 @@ static __host__ inline std::tuple<at::Tensor, at::Tensor> rmsnorm_bwd(
     const int cols = static_cast<int>(p.size(1));
     const int num_blocks = std::min(rows, RMSNORM_BWD_MAX_BLOCKS);
 
-    at::Tensor d_p = at::empty_like(p);
-    at::Tensor partials = at::empty({num_blocks, cols}, p.options().dtype(at::kFloat));
-    at::Tensor d_weight = at::empty({cols}, p.options().dtype(at::kFloat));
+    TORCH_CHECK(d_p.dim() == 2 && d_p.sizes() == p.sizes() && d_p.scalar_type() == at::ScalarType::BFloat16
+                    && d_p.is_contiguous(),
+                "latent_rmsnorm_bwd d_p must be a contiguous bfloat16 (rows, cols) tensor");
+    TORCH_CHECK(d_weight.dim() == 1 && d_weight.size(0) == cols
+                    && d_weight.scalar_type() == at::ScalarType::Float && d_weight.is_contiguous(),
+                "latent_rmsnorm_bwd d_weight must be a contiguous float32 (cols,) tensor");
+    TORCH_CHECK(partials.dim() == 2 && partials.size(0) == num_blocks && partials.size(1) == cols
+                    && partials.scalar_type() == at::ScalarType::Float && partials.is_contiguous(),
+                "latent_rmsnorm_bwd partials must be a contiguous float32 "
+                "(min(rows, 512), cols) tensor");
 
     rmsnorm_bwd_globals g {
         .d_routed = reinterpret_cast<const bf16 *>(d_routed.data_ptr()),
@@ -501,7 +530,25 @@ static __host__ inline std::tuple<at::Tensor, at::Tensor> rmsnorm_bwd(
         .cols = cols,
     };
     kittens::py::launch_kernel<rmsnorm_config, rmsnorm_bwd_reduce_globals, rmsnorm_bwd_reduce_kernel>(r);
+}
 
+static __host__ inline std::tuple<at::Tensor, at::Tensor> rmsnorm_bwd(
+    const at::Tensor &d_routed,
+    const at::Tensor &p,
+    const at::Tensor &rstd,
+    const at::Tensor &weight,
+    int64_t topk
+) {
+    TORCH_CHECK(p.dim() == 2, "latent_rmsnorm_bwd expects 2D activations");
+    const int rows = static_cast<int>(p.size(0));
+    const int cols = static_cast<int>(p.size(1));
+    const int num_blocks = std::min(rows, RMSNORM_BWD_MAX_BLOCKS);
+
+    at::Tensor d_p = at::empty_like(p);
+    at::Tensor partials = at::empty({num_blocks, cols}, p.options().dtype(at::kFloat));
+    at::Tensor d_weight = at::empty({cols}, p.options().dtype(at::kFloat));
+
+    rmsnorm_bwd_out(d_p, d_weight, partials, d_routed, p, rstd, weight, topk);
     return {d_p, d_weight};
 }
 
