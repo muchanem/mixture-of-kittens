@@ -373,6 +373,7 @@ def _make_fake_workspace(
         device=device,
         num_local_tokens=num_local_tokens,
         hidden_size=hidden_size,
+        routed_size=hidden_size,
         topk=topk,
         schedule_capacity=schedule_capacity,
         x_buffer=tensor((num_local_tokens, hidden_size), torch.bfloat16),
@@ -1151,7 +1152,12 @@ def test_custom_op_mutation_schemas() -> None:
             "hidden_routed",
         },
         "fwd_epilogue": set(),
+        "fwd_epilogue_routed": set(),
         "bwd_epilogue": set(),
+        "latent_gemm": set(),
+        "latent_gemm_out": {"out"},
+        "latent_rmsnorm_fwd": {"out"},
+        "latent_rmsnorm_bwd": set(),
     }
     actual = {}
     for name in expected:

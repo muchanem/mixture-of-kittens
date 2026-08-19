@@ -7,6 +7,9 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from .ops import (
+    LATENT_GEMM_AB,
+    LATENT_GEMM_ABT,
+    LATENT_GEMM_ATB,
     all_gather_top_experts,
     barrier_all,
     bwd_epilogue,
@@ -15,6 +18,11 @@ from .ops import (
     dispatch_mlp_swiglu_combine_fwd_mxfp8,
     dispatch_mlp_swiglu_combine_fwd_bf16,
     fwd_epilogue,
+    fwd_epilogue_routed,
+    latent_gemm,
+    latent_gemm_out,
+    latent_rmsnorm_bwd,
+    latent_rmsnorm_fwd,
     schedule,
 )
 
@@ -38,6 +46,27 @@ class MoKSchedule:
 
 
 @dataclass(frozen=True, slots=True)
+class MoKLatentWeights:
+    """The LatentMoE projections that bracket the megakernel.
+
+    `down` narrows tokens from the hidden width to the latent width before the dispatch, which is
+    what halves the all-to-all's wire traffic; `up` expands the routed combine back. Both are stored
+    out-features-major so that neither direction ever has to materialize a transpose.
+    """
+    down: torch.Tensor         # bfloat16 [latent_size, hidden_size]
+    norm_weight: torch.Tensor  # float32 [latent_size]
+    up: torch.Tensor           # bfloat16 [hidden_size, latent_size]
+    eps: float = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class MoKLatentContext:
+    projected: torch.Tensor  # bfloat16 [num_local_tokens, latent_size]; pre-norm down-projection
+    rstd: torch.Tensor       # float32 [num_local_tokens]
+    combined: torch.Tensor   # bfloat16 [num_local_tokens, latent_size]; router-weighted routed sum
+
+
+@dataclass(frozen=True, slots=True)
 class MoKForwardContext:
     x_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     gate_shared: torch.Tensor
@@ -56,18 +85,19 @@ class MoKWorkspace:
     device: torch.device                              # () torch.device
     num_local_tokens: int                             # () int
     hidden_size: int                                  # () int
+    routed_size: int                                  # () int; latent width, or hidden_size
     topk: int                                         # () int
     schedule_capacity: int                            # () int
-    x_buffer: torch.Tensor                            # (num_local_tokens, hidden_size) bfloat16
+    x_buffer: torch.Tensor                            # (num_local_tokens, routed_size) bfloat16
     x_buffer_handle: Any                              # () SymmetricMemory handle
     x_buffer_ptrs: list[int]                          # (ep_size,) uintptr64
-    combine_buffer: torch.Tensor                      # (num_local_tokens * topk, hidden_size) bfloat16
+    combine_buffer: torch.Tensor                      # (num_local_tokens * topk, routed_size) bfloat16
     combine_buffer_handle: Any                        # () SymmetricMemory handle
     combine_buffer_ptrs: list[int]                    # (ep_size,) uintptr64
-    d_y_buffer: torch.Tensor                          # (num_local_tokens, hidden_size) bfloat16
+    d_y_buffer: torch.Tensor                          # (num_local_tokens, routed_size) bfloat16
     d_y_buffer_handle: Any                            # () SymmetricMemory handle
     d_y_buffer_ptrs: list[int]                        # (ep_size,) uintptr64
-    d_x_routed_buffer: torch.Tensor                   # (num_local_tokens * topk, hidden_size) bfloat16
+    d_x_routed_buffer: torch.Tensor                   # (num_local_tokens * topk, routed_size) bfloat16
     d_x_routed_buffer_handle: Any                     # () SymmetricMemory handle
     d_x_routed_buffer_ptrs: list[int]                 # (ep_size,) uintptr64
     router_weight_buffer: torch.Tensor                # (num_local_tokens, topk) float32
@@ -86,7 +116,7 @@ class MoKWorkspace:
     barrier_target: torch.Tensor                      # (1,) int32
 
 
-_WORKSPACE_CACHE: dict[tuple[str, int, int, int, int, int], MoKWorkspace] = {}
+_WORKSPACE_CACHE: dict[tuple[str, int, int, int, int, int, int], MoKWorkspace] = {}
 
 
 def validate_workspace_args(
@@ -97,6 +127,7 @@ def validate_workspace_args(
     num_local_tokens: int,
     hidden_size: int,
     topk: int,
+    latent_size: int | None = None,
 ) -> None:
     """Validates the arguments used to create or retrieve a workspace.
 
@@ -107,9 +138,13 @@ def validate_workspace_args(
         num_local_tokens: int
         hidden_size:      int
         topk:             int
+        latent_size:      int | None
 
     Outputs:
         None
+
+    `latent_size` sizes every symmetric buffer the routed path touches. Leaving it None keeps them
+    at `hidden_size`, which is the non-latent shape.
     """
     if (
         type(config.schedule_capacity_multiplier) not in (int, float)
@@ -140,6 +175,11 @@ def validate_workspace_args(
         raise ValueError("hidden_size must be a positive integer")
     if hidden_size % 256 != 0:
         raise ValueError("hidden_size must be divisible by 256")
+    if latent_size is not None:
+        if type(latent_size) is not int or latent_size <= 0:
+            raise ValueError("latent_size must be a positive integer")
+        if latent_size % 256 != 0:
+            raise ValueError("latent_size must be divisible by 256")
     if type(topk) is not int or not 0 < topk <= 255:
         raise ValueError("topk must be an integer in [1, 255]")
     fwd_epilogue_smem_bytes = 2 * ((topk + 1) * 2048 + topk * 4) + 1024
@@ -165,6 +205,7 @@ def create_workspace(
     num_local_tokens: int,
     hidden_size: int,
     topk: int,
+    latent_size: int | None = None,
 ) -> MoKWorkspace:
     """Creates a new caller-owned workspace.
 
@@ -175,9 +216,14 @@ def create_workspace(
         num_local_tokens: int
         hidden_size:      int
         topk:             int
+        latent_size:      int | None
 
     Outputs:
         workspace: MoKWorkspace
+
+    With `latent_size` set, every buffer the all-to-all touches is allocated at the latent width
+    instead of the hidden one -- which is the whole point of a latent MoE, since those buffers are
+    the wire.
     """
     validate_workspace_args(
         config,
@@ -186,6 +232,7 @@ def create_workspace(
         num_local_tokens=num_local_tokens,
         hidden_size=hidden_size,
         topk=topk,
+        latent_size=latent_size,
     )
 
     device_index = device.index if device.index is not None else torch.cuda.current_device()
@@ -194,33 +241,35 @@ def create_workspace(
     ep_rank = dist.get_rank(group=group)
     ep_size = dist.get_world_size(group=group)
     schedule_capacity_factor = max(2, math.ceil(ep_size * config.schedule_capacity_multiplier))
+    routed_size = hidden_size if latent_size is None else latent_size
 
-    local_shape = torch.tensor([num_local_tokens, hidden_size, topk], dtype=torch.int64, device=device)
+    local_shape = torch.tensor([num_local_tokens, hidden_size, routed_size, topk],
+                               dtype=torch.int64, device=device)
     gathered_shapes = torch.empty(ep_size * local_shape.numel(), dtype=torch.int64, device=device)
     dist.all_gather_into_tensor(gathered_shapes, local_shape, group=group)
     gathered_shapes = gathered_shapes.view(ep_size, local_shape.numel())
     if not torch.all(gathered_shapes == local_shape).item():  # .item() here is fine since this is one-time setup
-        raise ValueError("MoK requires identical token, hidden, and top-k shapes on every EP rank")
+        raise ValueError("MoK requires identical token, hidden, latent, and top-k shapes on every EP rank")
     symm_mem.enable_symm_mem_for_group(group_name)
 
     schedule_capacity = num_local_tokens * topk * schedule_capacity_factor
 
-    x_buffer = symm_mem.empty(num_local_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    x_buffer = symm_mem.empty(num_local_tokens, routed_size, dtype=torch.bfloat16, device=device)
     x_buffer_handle = symm_mem.rendezvous(x_buffer, group_name)
     x_buffer_ptrs = [int(x_buffer_handle.buffer_ptrs[peer_rank]) for peer_rank in range(ep_size)]
 
-    combine_buffer = symm_mem.empty(num_local_tokens * topk, hidden_size,
+    combine_buffer = symm_mem.empty(num_local_tokens * topk, routed_size,
                                     dtype=torch.bfloat16, device=device)
     combine_buffer_handle = symm_mem.rendezvous(combine_buffer, group_name)
     combine_buffer_ptrs = [int(combine_buffer_handle.buffer_ptrs[peer_rank])
                            for peer_rank in range(ep_size)]
 
-    d_y_buffer = symm_mem.empty(num_local_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    d_y_buffer = symm_mem.empty(num_local_tokens, routed_size, dtype=torch.bfloat16, device=device)
     d_y_buffer_handle = symm_mem.rendezvous(d_y_buffer, group_name)
     d_y_buffer_ptrs = [int(d_y_buffer_handle.buffer_ptrs[peer_rank])
                        for peer_rank in range(ep_size)]
 
-    d_x_routed_buffer = symm_mem.empty(num_local_tokens * topk, hidden_size,
+    d_x_routed_buffer = symm_mem.empty(num_local_tokens * topk, routed_size,
                                       dtype=torch.bfloat16, device=device)
     d_x_routed_buffer_handle = symm_mem.rendezvous(d_x_routed_buffer, group_name)
     d_x_routed_buffer_ptrs = [int(d_x_routed_buffer_handle.buffer_ptrs[peer_rank])
@@ -255,8 +304,8 @@ def create_workspace(
 
     workspace = MoKWorkspace(
         group_name=group_name, ep_rank=ep_rank, ep_size=ep_size, device=device,
-        num_local_tokens=num_local_tokens, hidden_size=hidden_size, topk=topk,
-        schedule_capacity=schedule_capacity,
+        num_local_tokens=num_local_tokens, hidden_size=hidden_size, routed_size=routed_size,
+        topk=topk, schedule_capacity=schedule_capacity,
         x_buffer=x_buffer, x_buffer_handle=x_buffer_handle, x_buffer_ptrs=x_buffer_ptrs,
         combine_buffer=combine_buffer, combine_buffer_handle=combine_buffer_handle,
         combine_buffer_ptrs=combine_buffer_ptrs,
@@ -289,6 +338,7 @@ def get_workspace(
     num_local_tokens: int,
     hidden_size: int,
     topk: int,
+    latent_size: int | None = None,
 ) -> MoKWorkspace:
     """Returns a cached workspace, creating and caching one if absent.
 
@@ -299,6 +349,7 @@ def get_workspace(
         num_local_tokens: int
         hidden_size:      int
         topk:             int
+        latent_size:      int | None
 
     Outputs:
         workspace: MoKWorkspace
@@ -310,6 +361,7 @@ def get_workspace(
         num_local_tokens=num_local_tokens,
         hidden_size=hidden_size,
         topk=topk,
+        latent_size=latent_size,
     )
 
     device_index = device.index if device.index is not None else torch.cuda.current_device()
@@ -317,8 +369,10 @@ def get_workspace(
     group_name = group.group_name
     ep_size = dist.get_world_size(group=group)
     schedule_capacity_factor = max(2, math.ceil(ep_size * config.schedule_capacity_multiplier))
+    routed_size = hidden_size if latent_size is None else latent_size
 
-    cache_key = (group_name, device_index, num_local_tokens, hidden_size, topk, schedule_capacity_factor)
+    cache_key = (group_name, device_index, num_local_tokens, hidden_size, routed_size, topk,
+                 schedule_capacity_factor)
     cached_workspace = _WORKSPACE_CACHE.get(cache_key)
     if cached_workspace is not None:
         return cached_workspace
@@ -330,6 +384,7 @@ def get_workspace(
         num_local_tokens=num_local_tokens,
         hidden_size=hidden_size,
         topk=topk,
+        latent_size=latent_size,
     )
     _WORKSPACE_CACHE[cache_key] = workspace
     return workspace
@@ -471,6 +526,34 @@ def validate_inputs(
         raise ValueError("schedule capacity does not match the workspace")
 
 
+def validate_latent_weights(workspace: MoKWorkspace, latent: MoKLatentWeights) -> None:
+    """Validates a latent projection against the workspace it will feed.
+
+    Inputs:
+        workspace: MoKWorkspace
+        latent:    MoKLatentWeights
+
+    Outputs:
+        None
+    """
+    if not isinstance(latent, MoKLatentWeights):
+        raise TypeError("latent must be a MoKLatentWeights")
+    hidden_size, latent_size = workspace.hidden_size, workspace.routed_size
+    expected = (
+        ("latent.down", latent.down, torch.bfloat16, (latent_size, hidden_size)),
+        ("latent.norm_weight", latent.norm_weight, torch.float32, (latent_size,)),
+        ("latent.up", latent.up, torch.bfloat16, (hidden_size, latent_size)),
+    )
+    for name, tensor, dtype, shape in expected:
+        if (not tensor.is_cuda or tensor.device != workspace.device
+                or tensor.dtype != dtype or not tensor.is_contiguous()):
+            raise ValueError(f"{name} must be contiguous {dtype} on the workspace CUDA device")
+        if tuple(tensor.shape) != shape:
+            raise ValueError(f"{name} must have shape {shape}")
+    if not latent.eps > 0.0:
+        raise ValueError("latent.eps must be positive")
+
+
 def forward(
     config: MoKConfig,
     workspace: MoKWorkspace,
@@ -483,10 +566,9 @@ def forward(
     routed_gate_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     routed_up_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     routed_down_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-) -> tuple[
-    torch.Tensor,
-    MoKForwardContext,
-]:
+    latent: MoKLatentWeights | None = None,
+) -> (tuple[torch.Tensor, MoKForwardContext]
+     | tuple[torch.Tensor, MoKForwardContext, MoKLatentContext]):
     """Runs the MoE forward pass.
 
     Inputs:
@@ -501,17 +583,38 @@ def forward(
         routed_gate_weights: bfloat16 [num_local_experts, routed_intermediate_size, hidden_size] or MXFP8 data/scale tuple
         routed_up_weights:   bfloat16 [num_local_experts, routed_intermediate_size, hidden_size] or MXFP8 data/scale tuple
         routed_down_weights: bfloat16 [num_local_experts, hidden_size, routed_intermediate_size] or MXFP8 data/scale tuple
+        latent:              MoKLatentWeights | None
 
     Outputs:
         output:          bfloat16 [num_local_tokens, hidden_size]
         forward_context: MoKForwardContext
+        latent_context:  MoKLatentContext  -- only when `latent` is given
 
     The BF16 path permits distinct shared and routed intermediate sizes. The
     MXFP8 path currently requires them to be equal.
+
+    With `latent` given, the fused prologue runs before the pre-dispatch barrier and the fused
+    epilogue after the post-combine one. Neither can move inside the megakernel: the dispatch reads
+    peers' `x` buffers and the combine writes peers' combine buffers, so both orderings are
+    cross-rank, and the megakernel's readiness counters are rank-local.
     """
     validate_inputs(config, workspace, schedule, x, router_weights)
+    if latent is not None:
+        validate_latent_weights(workspace, latent)
+        if isinstance(routed_gate_weights, tuple):
+            raise NotImplementedError("the latent projection currently requires the BF16 routed path")
 
-    workspace.x_buffer.copy_(x)  # TODO: we can remove this
+    if latent is None:
+        workspace.x_buffer.copy_(x)  # TODO: we can remove this
+        x_shared = None
+        projected = None
+        rstd = None
+    else:
+        # Prologue: narrow the tokens, then normalize straight into the symmetric buffer the
+        # dispatch will read. `projected` is the pre-norm result, which the backward needs.
+        projected = latent_gemm(x, latent.down, LATENT_GEMM_ABT)
+        rstd = latent_rmsnorm_fwd(workspace.x_buffer, projected, latent.norm_weight, latent.eps)
+        x_shared = x
     workspace.router_weight_buffer.copy_(router_weights)
     barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
                 workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
@@ -556,6 +659,7 @@ def forward(
             schedule.num_tokens, schedule.tokens_per_expert,
             workspace.topk, config.fwd_num_comm_sms,
             config.macrobatch_size, config.minibatch_size,
+            x_shared,
         )
         forward_context = MoKForwardContext(
             x_routed=x_routed,
@@ -569,8 +673,17 @@ def forward(
 
     barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
                 workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
-    output = fwd_epilogue(y_shared, workspace.combine_buffer, workspace.router_weight_buffer)
-    return output, forward_context
+    if latent is None:
+        output = fwd_epilogue(y_shared, workspace.combine_buffer, workspace.router_weight_buffer)
+        return output, forward_context
+
+    # Epilogue: reduce the routed rows at the latent width, then expand on top of the shared
+    # experts' output in place. `y_shared` is megakernel scratch nothing else reads, so accumulating
+    # into it is what removes the separate add pass a functional expand-then-add would cost.
+    combined = fwd_epilogue_routed(workspace.combine_buffer, workspace.router_weight_buffer)
+    latent_gemm_out(y_shared, combined, latent.up, LATENT_GEMM_ABT, True)
+    latent_context = MoKLatentContext(projected=projected, rstd=rstd, combined=combined)
+    return y_shared, forward_context, latent_context
 
 
 def backward(
@@ -587,16 +700,9 @@ def backward(
     routed_gate_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     routed_up_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     routed_down_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
+    latent: MoKLatentWeights | None = None,
+    latent_context: MoKLatentContext | None = None,
+) -> tuple[torch.Tensor, ...]:
     """Runs the MoE backward pass.
 
     Inputs:
@@ -624,15 +730,42 @@ def backward(
         d_shared_up_weights:   bfloat16 [shared_intermediate_size, hidden_size]
         d_shared_down_weights: bfloat16 [hidden_size, shared_intermediate_size]
 
+    With `latent` given, three more gradients follow the eight above:
+
+        d_latent_down_weights: bfloat16 [latent_size, hidden_size]
+        d_latent_norm_weight:  float32 [latent_size]
+        d_latent_up_weights:   bfloat16 [hidden_size, latent_size]
+
     The BF16 path permits distinct shared and routed intermediate sizes. The
     MXFP8 path currently requires them to be equal.
     """
     validate_inputs(config, workspace, schedule, x, router_weights, grad_output)
     if not isinstance(forward_context, MoKForwardContext):
         raise TypeError("forward_context must be a MoKForwardContext")
+    if latent is not None:
+        validate_latent_weights(workspace, latent)
+        if not isinstance(latent_context, MoKLatentContext):
+            raise TypeError("latent_context must be the MoKLatentContext the forward returned")
+        if isinstance(routed_gate_weights, tuple):
+            raise NotImplementedError("the latent projection currently requires the BF16 routed path")
 
-    workspace.d_y_buffer.copy_(grad_output)                # TODO: we can remove this
-    workspace.x_buffer.copy_(x)                            # TODO: we can remove this
+    if latent is None:
+        workspace.d_y_buffer.copy_(grad_output)            # TODO: we can remove this
+        workspace.x_buffer.copy_(x)                        # TODO: we can remove this
+        x_shared = None
+        d_y_shared = None
+    else:
+        # The routed path carries the up-projection's input gradient at the latent width; the shared
+        # experts keep the full-width one. Writing d_r straight into the symmetric buffer is again
+        # what removes the staging copy.
+        latent_gemm_out(workspace.d_y_buffer, grad_output, latent.up, LATENT_GEMM_AB, False)
+        # The megakernel replays the routed forward, so `x_buffer` has to hold the projected tokens
+        # again. Renormalizing `projected` reproduces them exactly and costs one elementwise pass,
+        # which is cheaper than carrying another [tokens, latent] tensor through the graph.
+        latent_rmsnorm_fwd(workspace.x_buffer, latent_context.projected,
+                           latent.norm_weight, latent.eps)
+        x_shared = x
+        d_y_shared = grad_output
     workspace.router_weight_buffer.copy_(router_weights)   # TODO: we can remove this
     barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
                 workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
@@ -695,11 +828,27 @@ def backward(
             schedule.num_tokens, schedule.tokens_per_expert,
             workspace.topk, config.bwd_num_comm_sms,
             config.macrobatch_size, config.minibatch_size,
+            x_shared,
+            d_y_shared,
         )
 
     barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
                 workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
-    d_x = bwd_epilogue(d_x_shared, workspace.d_x_routed_buffer)
     d_router_weights = workspace.d_router_weight_buffer.clone()  # TODO: we can remove this
-    return (d_x, d_router_weights, d_w_routed_gate, d_w_routed_up, d_w_routed_down,
-            d_w_shared_gate, d_w_shared_up, d_w_shared_down)
+    if latent is None:
+        d_x = bwd_epilogue(d_x_shared, workspace.d_x_routed_buffer)
+        return (d_x, d_router_weights, d_w_routed_gate, d_w_routed_up, d_w_routed_down,
+                d_w_shared_gate, d_w_shared_up, d_w_shared_down)
+
+    # Reduce the routed rows and backpropagate the norm in one pass, then take the down-projection's
+    # dgrad straight on top of `d_x_shared`. Between them these do what `bwd_epilogue` does for the
+    # non-latent path, without either the reduced gradient or the expanded one reaching HBM.
+    d_projected, d_latent_norm_weight = latent_rmsnorm_bwd(
+        workspace.d_x_routed_buffer, latent_context.projected, latent_context.rstd,
+        latent.norm_weight, workspace.topk)
+    d_latent_down_weights = latent_gemm(d_projected, x, LATENT_GEMM_ATB)
+    d_latent_up_weights = latent_gemm(grad_output, latent_context.combined, LATENT_GEMM_ATB)
+    latent_gemm_out(d_x_shared, d_projected, latent.down, LATENT_GEMM_AB, True)
+    return (d_x_shared, d_router_weights, d_w_routed_gate, d_w_routed_up, d_w_routed_down,
+            d_w_shared_gate, d_w_shared_up, d_w_shared_down,
+            d_latent_down_weights, d_latent_norm_weight, d_latent_up_weights)

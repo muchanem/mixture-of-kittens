@@ -2,6 +2,7 @@
 #include "mxfp8.cuh"
 #include "scheduler.cuh"
 #include "utils.cuh"
+#include "latent.cuh"
 #include "ffi_adapter.cuh"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -83,6 +84,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("combine_buffer"), pybind11::arg("topk_weights"));
     m.def("bwd_epilogue", &utils::bwd_epilogue, "",
           pybind11::arg("d_x_shared"), pybind11::arg("d_x_routed_buffer"));
+    m.def("latent_gemm", &latent::latent_gemm, "",
+          pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("mode"));
+    m.def("latent_gemm_out", &latent::latent_gemm_out, "",
+          pybind11::arg("out"), pybind11::arg("a"), pybind11::arg("b"),
+          pybind11::arg("mode"), pybind11::arg("accumulate"));
+    m.def("latent_rmsnorm_fwd", &latent::rmsnorm_fwd, "",
+          pybind11::arg("out"), pybind11::arg("p"), pybind11::arg("norm_weight"), pybind11::arg("eps"));
+    m.def("latent_rmsnorm_bwd", &latent::rmsnorm_bwd, "",
+          pybind11::arg("d_routed"), pybind11::arg("p"), pybind11::arg("rstd"),
+          pybind11::arg("norm_weight"), pybind11::arg("topk"));
     m.def("levanter_mok_ffi_abi_version", []() { return levanter_mok_ffi_abi_version(); });
     m.def("levanter_mok_bf16_forward", []() {
         return pybind11::capsule(reinterpret_cast<void *>(levanter_mok_bf16_forward));

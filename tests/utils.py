@@ -462,3 +462,282 @@ def check_correctness(
     if print_stats or not passed:
         print(f"{name}: abs error mean={abs_error_mean:.6e}, abs error max={abs_error_max:.6e}, relative error={relative_error:.6e}")
     assert passed, f"{name} exceeded tolerance: abs error max {abs_error_max:.6e} > {absolute_tolerance:.6e} or relative error {relative_error:.6e} > {relative_tolerance:.6e}"
+
+
+def latent_shapes(world_size: int) -> tuple[tuple[str, int, int, int, int, int, int], ...]:
+    return (  # (name, routed experts, hidden dim, latent dim, intermediate dim, top-k, num local tokens)
+        ("Latent 2048->1024", 2 * world_size, 2048, 1024, 512, 4, 512),
+        ("Latent 6144->3072", 2 * world_size, 6144, 3072, 1024, 6, 512),
+        ("Latent minimum widths", world_size, 512, 256, 256, 1, 512),
+        ("Latent no narrowing", world_size, 1024, 1024, 256, 2, 512),
+    )
+
+
+def generate_latent_inputs(
+    rank: int,
+    device: torch.device,
+    num_experts: int,
+    num_local_experts: int,
+    topk: int,
+    num_local_tokens: int,
+    hidden_dim: int,
+    latent_dim: int,
+    intermediate_dim: int,
+) -> tuple[
+    torch.Tensor,  # x
+    torch.Tensor,  # topk_experts
+    torch.Tensor,  # router_weights
+    torch.Tensor,  # w_shared_gate
+    torch.Tensor,  # w_shared_up
+    torch.Tensor,  # w_shared_down
+    torch.Tensor,  # w_routed_gate
+    torch.Tensor,  # w_routed_up
+    torch.Tensor,  # w_routed_down
+    torch.Tensor,  # w_latent_down
+    torch.Tensor,  # latent_norm_weight
+    torch.Tensor,  # w_latent_up
+    torch.Tensor,  # d_output
+]:
+    """Generates a LatentMoE problem: shared experts at the hidden width, routed experts at the latent one."""
+    generator = torch.Generator(device=device).manual_seed(1234 + rank)
+
+    router_logits = torch.randn(num_local_tokens, num_experts, generator=generator, device=device)
+    topk_values, topk_experts = torch.topk(router_logits, topk, dim=1)
+    router_weights = torch.softmax(topk_values.float(), dim=-1)
+
+    x = torch.randn(num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16)
+    w_shared_gate = torch.randn(intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    w_shared_up = torch.randn(intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    w_shared_down = torch.randn(hidden_dim, intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * intermediate_dim**-0.5
+    w_routed_gate = torch.randn(num_local_experts, intermediate_dim, latent_dim, generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+    w_routed_up = torch.randn(num_local_experts, intermediate_dim, latent_dim, generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+    w_routed_down = torch.randn(num_local_experts, latent_dim, intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * intermediate_dim**-0.5
+    w_latent_down = torch.randn(latent_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    latent_norm_weight = 1.0 + 0.1 * torch.randn(latent_dim, generator=generator, device=device, dtype=torch.float32)
+    w_latent_up = torch.randn(hidden_dim, latent_dim, generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+    d_output = torch.randn(num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+
+    return (
+        x,
+        topk_experts,
+        router_weights,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+        w_latent_down,
+        latent_norm_weight,
+        w_latent_up,
+        d_output,
+    )
+
+
+def run_latent_rmsnorm_fwd_reference(
+    projected: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RMSNorm over the latent width, in the fp32 the kernel accumulates in.
+
+    Inputs:
+        projected:   bfloat16 [num_local_tokens, latent_size]
+        norm_weight: float32 [latent_size]
+        eps:         float
+
+    Outputs:
+        normalized: bfloat16 [num_local_tokens, latent_size]
+        rstd:       float32 [num_local_tokens]
+    """
+    projected_float = projected.float()
+    rstd = torch.rsqrt(projected_float.pow(2).mean(-1) + eps)
+    normalized = (projected_float * rstd.unsqueeze(1) * norm_weight).to(torch.bfloat16)
+    return normalized, rstd
+
+
+def run_latent_rmsnorm_bwd_reference(
+    d_routed_buffer: torch.Tensor,
+    projected: torch.Tensor,
+    norm_weight: torch.Tensor,
+    topk: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The fused top-k reduce plus RMSNorm backward, differentiated by torch itself.
+
+    Inputs:
+        d_routed_buffer: bfloat16 [num_local_tokens * topk, latent_size]
+        projected:       bfloat16 [num_local_tokens, latent_size]
+        norm_weight:     float32 [latent_size]
+        topk:            int
+        eps:             float
+
+    Outputs:
+        d_projected:   bfloat16 [num_local_tokens, latent_size]
+        d_norm_weight: float32 [latent_size]
+
+    Reducing the routed rows first and differentiating the norm alone is the same function the fused
+    kernel computes, so this doubles as the gradient check for it.
+    """
+    num_local_tokens, latent_size = projected.shape
+    d_normalized = d_routed_buffer.view(num_local_tokens, topk, latent_size).float().sum(dim=1)
+
+    projected_leaf = projected.detach().requires_grad_()
+    norm_weight_leaf = norm_weight.detach().requires_grad_()
+    projected_float = projected_leaf.float()
+    rstd = torch.rsqrt(projected_float.pow(2).mean(-1, keepdim=True) + eps)
+    normalized = projected_float * rstd * norm_weight_leaf
+    d_projected, d_norm_weight = torch.autograd.grad(
+        normalized, (projected_leaf, norm_weight_leaf), d_normalized)
+    return d_projected.to(torch.bfloat16), d_norm_weight
+
+
+def run_latent_reference_bf16(
+    x: torch.Tensor,                   # [T, H]
+    topk_experts: torch.Tensor,        # [T, TOPK]
+    router_weights: torch.Tensor,      # [T, TOPK]
+    w_shared_gate: torch.Tensor,       # [I, H]
+    w_shared_up: torch.Tensor,         # [I, H]
+    w_shared_down: torch.Tensor,       # [H, I]
+    w_routed_gate: torch.Tensor,       # [E, I, L]
+    w_routed_up: torch.Tensor,         # [E, I, L]
+    w_routed_down: torch.Tensor,       # [E, L, I]
+    w_latent_down: torch.Tensor,       # [L, H]
+    latent_norm_weight: torch.Tensor,  # [L]
+    w_latent_up: torch.Tensor,         # [H, L]
+    eps: float,
+    d_output: torch.Tensor,            # [T, H]
+) -> tuple[
+    torch.Tensor,  # output
+    torch.Tensor,  # d_x
+    torch.Tensor,  # d_router_weights
+    torch.Tensor,  # d_w_routed_gate
+    torch.Tensor,  # d_w_routed_up
+    torch.Tensor,  # d_w_routed_down
+    torch.Tensor,  # d_w_shared_gate
+    torch.Tensor,  # d_w_shared_up
+    torch.Tensor,  # d_w_shared_down
+    torch.Tensor,  # d_w_latent_down
+    torch.Tensor,  # d_latent_norm_weight
+    torch.Tensor,  # d_w_latent_up
+]:
+    """The whole LatentMoE layer in torch, with autograd supplying every gradient.
+
+    The all-to-alls carry latent-width rows in both directions, which is the property the fused
+    prologue and epilogue exist to create.
+    """
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+
+    num_local_experts = w_routed_gate.shape[0]
+    num_local_tokens, hidden = x.shape
+    latent = w_latent_down.shape[0]
+    topk = topk_experts.shape[1]
+    num_routes = num_local_tokens * topk
+
+    # Down-projection and latent norm
+    x_down = x.detach().requires_grad_()
+    w_latent_down = w_latent_down.detach().requires_grad_()
+    latent_norm_weight = latent_norm_weight.detach().requires_grad_()
+    projected = x_down @ w_latent_down.T
+    rstd = torch.rsqrt(projected.float().pow(2).mean(-1, keepdim=True) + eps)
+    normalized = projected.float() * rstd * latent_norm_weight
+    routed_x = normalized.to(torch.bfloat16)
+
+    # Dispatch all-to-all, now at the latent width
+    topk_experts_flat = topk_experts.flatten()
+    destination_ranks = topk_experts_flat // num_local_experts
+    dispatch_order = torch.argsort(destination_ranks, stable=True)
+    send_counts = torch.bincount(destination_ranks, minlength=world_size)
+    all_send_counts = torch.empty(world_size, world_size, dtype=torch.int64, device=x.device)
+    dist.all_gather_into_tensor(all_send_counts, send_counts)
+    send_splits = send_counts.tolist()
+    recv_splits = all_send_counts[:, rank].tolist()
+    num_recv = sum(recv_splits)
+    send_x = routed_x.detach()[dispatch_order // topk]
+    send_local_experts = (topk_experts_flat[dispatch_order] % num_local_experts).contiguous()
+    recv_x = all_to_all(send_x, num_recv, recv_splits, send_splits).requires_grad_()
+    recv_local_experts = all_to_all(send_local_experts, num_recv, recv_splits, send_splits)
+
+    # Routed expert FFN
+    w_routed_gate = w_routed_gate.detach().requires_grad_()
+    w_routed_up = w_routed_up.detach().requires_grad_()
+    w_routed_down = w_routed_down.detach().requires_grad_()
+    recv_output = torch.zeros_like(recv_x)
+    for expert_idx in range(num_local_experts):
+        rows = (recv_local_experts == expert_idx).nonzero().flatten()
+        expert_x = recv_x[rows]
+        gate = expert_x @ w_routed_gate[expert_idx].T
+        up = expert_x @ w_routed_up[expert_idx].T
+        hidden_activations = torch.nn.functional.silu(gate) * up
+        recv_output = recv_output.index_copy(0, rows, hidden_activations @ w_routed_down[expert_idx].T)
+
+    # Combine all-to-all and the router-weighted sum, both at the latent width
+    returned_output = all_to_all(recv_output.detach(), num_routes, send_splits, recv_splits)
+    flat_output = torch.empty_like(returned_output)
+    flat_output[dispatch_order] = returned_output
+    combined = ((flat_output.view(num_local_tokens, topk, latent).float()
+                 * router_weights.unsqueeze(2)).sum(1)).to(torch.bfloat16)
+
+    # Up-projection
+    combined_leaf = combined.detach().requires_grad_()
+    w_latent_up = w_latent_up.detach().requires_grad_()
+    expanded = combined_leaf @ w_latent_up.T
+
+    # Shared expert FFN, still at the hidden width
+    x_shared = x.detach().requires_grad_()
+    w_shared_gate = w_shared_gate.detach().requires_grad_()
+    w_shared_up = w_shared_up.detach().requires_grad_()
+    w_shared_down = w_shared_down.detach().requires_grad_()
+    gate_shared = x_shared @ w_shared_gate.T
+    up_shared = x_shared @ w_shared_up.T
+    shared_output = (torch.nn.functional.silu(gate_shared) * up_shared) @ w_shared_down.T
+
+    output = (expanded.float() + shared_output.float()).to(torch.bfloat16)
+
+    # Up-projection backward
+    d_combined, d_w_latent_up = torch.autograd.grad(
+        expanded, (combined_leaf, w_latent_up), d_output)
+
+    # Reverse combine, expert backward, reverse dispatch -- all at the latent width
+    d_flat_output = (d_combined.unsqueeze(1).float() * router_weights.unsqueeze(2)).to(torch.bfloat16)
+    d_send_output = d_flat_output.reshape(-1, latent)[dispatch_order]
+    d_recv_output = all_to_all(d_send_output, num_recv, recv_splits, send_splits).contiguous()
+    d_recv_x, d_w_routed_gate, d_w_routed_up, d_w_routed_down = torch.autograd.grad(
+        recv_output,
+        (recv_x, w_routed_gate, w_routed_up, w_routed_down),
+        d_recv_output,
+    )
+    returned_d_x = all_to_all(d_recv_x, num_routes, send_splits, recv_splits)
+    flat_d_x = torch.empty_like(returned_d_x)
+    flat_d_x[dispatch_order] = returned_d_x
+    d_routed_x = flat_d_x.view(num_local_tokens, topk, latent).float().sum(1)
+
+    # Norm and down-projection backward
+    d_x_down, d_w_latent_down, d_latent_norm_weight = torch.autograd.grad(
+        normalized, (x_down, w_latent_down, latent_norm_weight), d_routed_x)
+
+    d_x_shared, d_w_shared_gate, d_w_shared_up, d_w_shared_down = torch.autograd.grad(
+        shared_output,
+        (x_shared, w_shared_gate, w_shared_up, w_shared_down),
+        d_output,
+    )
+
+    d_x = (d_x_down.float() + d_x_shared.float()).to(torch.bfloat16)
+    d_router_weights = (d_combined.unsqueeze(1).float()
+                        * flat_output.view(num_local_tokens, topk, latent).float()).sum(2)
+
+    return (
+        output,
+        d_x,
+        d_router_weights,
+        d_w_routed_gate,
+        d_w_routed_up,
+        d_w_routed_down,
+        d_w_shared_gate,
+        d_w_shared_up,
+        d_w_shared_down,
+        d_w_latent_down,
+        d_latent_norm_weight,
+        d_w_latent_up,
+    )

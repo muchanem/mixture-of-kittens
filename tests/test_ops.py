@@ -7,6 +7,9 @@ import torch.distributed as dist
 from mok import functional
 from mok.functional import get_workspace
 from mok.ops import (
+    LATENT_GEMM_AB,
+    LATENT_GEMM_ABT,
+    LATENT_GEMM_ATB,
     all_gather_top_experts,
     barrier_all,
     bwd_epilogue,
@@ -16,6 +19,10 @@ from mok.ops import (
     dispatch_mlp_swiglu_combine_fwd_bf16,
     fwd_epilogue,
     fwd_epilogue_routed,
+    latent_gemm,
+    latent_gemm_out,
+    latent_rmsnorm_bwd,
+    latent_rmsnorm_fwd,
     mxfp8_quantize,
     schedule,
 )
@@ -24,12 +31,15 @@ from .utils import (
     check_correctness,
     generate_inputs,
     generate_topk_experts,
+    latent_shapes,
     mok_params,
     run_all_gather_top_experts_reference,
     run_bwd_epilogue_reference,
     run_forward_reference_bf16,
     run_fwd_epilogue_reference,
     run_fwd_epilogue_routed_reference,
+    run_latent_rmsnorm_bwd_reference,
+    run_latent_rmsnorm_fwd_reference,
     run_mxfp8_quantize_reference,
     run_reference_bf16,
     run_schedule_reference,
@@ -1853,3 +1863,169 @@ def test_bwd_epilogue(context: tuple[int, int, torch.device]) -> None:
             pass
         else:
             raise AssertionError(f"{failure_name} should have failed")
+
+
+def test_latent_gemm(context: tuple[int, int, torch.device]) -> None:
+    """The one BF16 GEMM every latent projection runs, in all three operand forms.
+
+    The weight layouts are picked so that neither direction needs a materialized transpose, which
+    means the forward, the dgrad and the wgrad each land on a different form. All three are checked
+    here against torch, in both the plain-store and accumulating variants.
+    """
+    rank, world_size, device = context
+    cases = (  # (name, M, N, K)
+        ("512x1024x2048", 512, 1024, 2048),
+        ("768x256x6144", 768, 256, 6144),
+        ("256x3072x512", 256, 3072, 512),
+    )
+    for name, m, n, k in cases:
+        generator = torch.Generator(device=device).manual_seed(9876 + rank)
+
+        def sample(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, generator=generator, device=device, dtype=torch.bfloat16) * shape[-1] ** -0.5
+
+        a_mk, b_nk, b_kn, a_km = sample(m, k), sample(n, k), sample(k, n), sample(k, m)
+        base = sample(m, n)
+        for mode_name, mode, a, b, reference in (
+            ("ABt", LATENT_GEMM_ABT, a_mk, b_nk, a_mk.float() @ b_nk.float().T),
+            ("AB", LATENT_GEMM_AB, a_mk, b_kn, a_mk.float() @ b_kn.float()),
+            ("AtB", LATENT_GEMM_ATB, a_km, b_kn, a_km.float().T @ b_kn.float()),
+        ):
+            check_correctness(
+                f"{name}/{mode_name}",
+                reference.to(torch.bfloat16),
+                latent_gemm(a, b, mode),
+                BF16_TOLERANCE,
+                print_stats=rank == 0,
+            )
+            accumulated = base.clone()
+            latent_gemm_out(accumulated, a, b, mode, True)
+            check_correctness(
+                f"{name}/{mode_name}-accumulate",
+                (base.float() + reference).to(torch.bfloat16),
+                accumulated,
+                BF16_TOLERANCE,
+                print_stats=rank == 0,
+            )
+
+
+def test_latent_rmsnorm(context: tuple[int, int, torch.device]) -> None:
+    """The fused prologue norm and the fused backward that reduces the routed rows with it.
+
+    The backward reference differentiates a plain torch RMSNorm with autograd, so this is a real
+    gradient check on the kernel rather than a restatement of its own arithmetic.
+    """
+    rank, world_size, device = context
+    eps = 1e-6
+    for shape_name, _, hidden_dim, latent_dim, _, topk, num_local_tokens in latent_shapes(world_size):
+        del hidden_dim
+        generator = torch.Generator(device=device).manual_seed(5678 + rank)
+        projected = torch.randn(
+            num_local_tokens, latent_dim, generator=generator, device=device, dtype=torch.bfloat16)
+        norm_weight = 1.0 + 0.1 * torch.randn(
+            latent_dim, generator=generator, device=device, dtype=torch.float32)
+        d_routed_buffer = torch.randn(
+            num_local_tokens * topk, latent_dim,
+            generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+
+        out = torch.empty_like(projected)
+        rstd = latent_rmsnorm_fwd(out, projected, norm_weight, eps)
+        reference_out, reference_rstd = run_latent_rmsnorm_fwd_reference(projected, norm_weight, eps)
+        check_correctness(f"{shape_name}/rmsnorm-fwd", reference_out, out, BF16_TOLERANCE,
+                          print_stats=rank == 0)
+        check_correctness(f"{shape_name}/rmsnorm-rstd", reference_rstd, rstd, BF16_TOLERANCE,
+                          print_stats=rank == 0)
+
+        d_projected, d_norm_weight = latent_rmsnorm_bwd(
+            d_routed_buffer, projected, rstd, norm_weight, topk)
+        reference_d_projected, reference_d_norm_weight = run_latent_rmsnorm_bwd_reference(
+            d_routed_buffer, projected, norm_weight, topk, eps)
+        check_correctness(f"{shape_name}/rmsnorm-bwd-d_projected", reference_d_projected,
+                          d_projected, BF16_TOLERANCE, print_stats=rank == 0)
+        check_correctness(f"{shape_name}/rmsnorm-bwd-d_norm_weight", reference_d_norm_weight,
+                          d_norm_weight, BF16_TOLERANCE, print_stats=rank == 0)
+
+
+def test_latent_projections_autograd(context: tuple[int, int, torch.device]) -> None:
+    """The fused prologue and epilogue composed exactly as `functional` composes them, against autograd.
+
+    This is the gradient check that matters: a small torch model does the same down-projection, norm,
+    router-weighted reduce and up-projection, torch differentiates it, and every gradient the fused
+    kernels produce is compared to what autograd says. The routed experts are replaced by an identity
+    so that only the two projections are under test.
+    """
+    rank, world_size, device = context
+    eps = 1e-6
+    for shape_name, _, hidden_dim, latent_dim, _, topk, num_local_tokens in latent_shapes(world_size):
+        generator = torch.Generator(device=device).manual_seed(2468 + rank)
+        x = torch.randn(num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16)
+        w_down = torch.randn(latent_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+        norm_weight = 1.0 + 0.1 * torch.randn(latent_dim, generator=generator, device=device, dtype=torch.float32)
+        w_up = torch.randn(hidden_dim, latent_dim, generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+        # Stands in for the routed experts' output, which the fused path never sees at hidden width.
+        combine_buffer = torch.randn(
+            num_local_tokens * topk, latent_dim,
+            generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+        topk_weights = torch.softmax(
+            torch.randn(num_local_tokens, topk, generator=generator, device=device), dim=-1)
+        y_shared = torch.randn(
+            num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16)
+        d_output = torch.randn(
+            num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+        # The gradient the routed experts would send back, one row per route.
+        d_x_routed_buffer = torch.randn(
+            num_local_tokens * topk, latent_dim,
+            generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
+
+        # Fused forward: prologue, then epilogue on top of the shared experts' output in place.
+        projected = latent_gemm(x, w_down, LATENT_GEMM_ABT)
+        routed_x = torch.empty_like(projected)
+        rstd = latent_rmsnorm_fwd(routed_x, projected, norm_weight, eps)
+        combined = fwd_epilogue_routed(combine_buffer, topk_weights)
+        output = y_shared.clone()
+        latent_gemm_out(output, combined, w_up, LATENT_GEMM_ABT, True)
+
+        # Fused backward.
+        d_combined = latent_gemm(d_output, w_up, LATENT_GEMM_AB)
+        d_w_up = latent_gemm(d_output, combined, LATENT_GEMM_ATB)
+        d_projected, d_norm_weight = latent_rmsnorm_bwd(
+            d_x_routed_buffer, projected, rstd, norm_weight, topk)
+        d_w_down = latent_gemm(d_projected, x, LATENT_GEMM_ATB)
+        d_x = torch.zeros_like(x)
+        latent_gemm_out(d_x, d_projected, w_down, LATENT_GEMM_AB, True)
+
+        # Autograd reference over the same composition.
+        x_leaf = x.detach().requires_grad_()
+        w_down_leaf = w_down.detach().requires_grad_()
+        norm_weight_leaf = norm_weight.detach().requires_grad_()
+        w_up_leaf = w_up.detach().requires_grad_()
+        combined_leaf = combined.detach().requires_grad_()
+
+        reference_projected = x_leaf @ w_down_leaf.T
+        reference_rstd = torch.rsqrt(reference_projected.float().pow(2).mean(-1, keepdim=True) + eps)
+        reference_normalized = reference_projected.float() * reference_rstd * norm_weight_leaf
+        reference_expanded = combined_leaf @ w_up_leaf.T
+        reference_output = (y_shared.float() + reference_expanded.float()).to(torch.bfloat16)
+        reference_combined = run_fwd_epilogue_routed_reference(combine_buffer, topk_weights)
+
+        reference_d_combined, reference_d_w_up = torch.autograd.grad(
+            reference_expanded, (combined_leaf, w_up_leaf), d_output)
+        reference_d_normalized = d_x_routed_buffer.view(
+            num_local_tokens, topk, latent_dim).float().sum(dim=1)
+        reference_d_x, reference_d_w_down, reference_d_norm_weight = torch.autograd.grad(
+            reference_normalized, (x_leaf, w_down_leaf, norm_weight_leaf), reference_d_normalized)
+
+        for name, reference, actual, tolerance in (
+            ("projected", reference_projected, projected, BF16_TOLERANCE),
+            ("routed_x", reference_normalized.to(torch.bfloat16), routed_x, BF16_TOLERANCE),
+            ("rstd", reference_rstd.squeeze(1), rstd, BF16_TOLERANCE),
+            ("combined", reference_combined, combined, BF16_TOLERANCE),
+            ("output", reference_output, output, BF16_TOLERANCE),
+            ("d_combined", reference_d_combined, d_combined, BF16_TOLERANCE),
+            ("d_w_up", reference_d_w_up, d_w_up, BF16_TOLERANCE),
+            ("d_w_down", reference_d_w_down, d_w_down, BF16_TOLERANCE),
+            ("d_norm_weight", reference_d_norm_weight, d_norm_weight, BF16_TOLERANCE),
+            ("d_x", reference_d_x, d_x, BF16_TOLERANCE),
+        ):
+            check_correctness(f"{shape_name}/{name}", reference, actual, tolerance,
+                              print_stats=rank == 0)

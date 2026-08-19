@@ -12,11 +12,14 @@ from .utils import (
     MXFP8_TOLERANCE,
     check_correctness,
     generate_inputs,
+    generate_latent_inputs,
     generate_topk_experts,
+    latent_shapes,
     mok_params,
     run_all_gather_top_experts_reference,
     run_forward_reference_bf16,
     run_fwd_epilogue_reference,
+    run_latent_reference_bf16,
     run_reference_bf16,
     run_schedule_reference,
     shapes,
@@ -1246,3 +1249,125 @@ def test_backward_bf16(context: tuple[int, int, torch.device]) -> None:
             pass
         else:
             raise AssertionError(f"{failure_name} should have failed")
+
+
+def test_latent_bf16(context: tuple[int, int, torch.device]) -> None:
+    """The whole LatentMoE layer through `functional`, forward and backward, against torch autograd.
+
+    The fused prologue and epilogue sit outside the megakernel because they have to: the dispatch
+    reads peers' `x` buffers and the combine writes peers' combine buffers, so a projection folded
+    into the minibatch pipeline would need a cross-rank readiness signal the design does not have.
+    What this test pins down is that the two of them, plus the megakernel between them, compute the
+    same function -- and the same gradients -- as a plain torch model whose all-to-alls carry
+    latent-width rows.
+    """
+    rank, world_size, device = context
+    eps = 1e-6
+    for shape in latent_shapes(world_size):
+        (shape_name, num_experts, hidden_dim, latent_dim,
+         intermediate_dim, topk, num_local_tokens) = shape
+        assert num_experts % world_size == 0
+        num_local_experts = num_experts // world_size
+        config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
+        workspace = get_workspace(
+            config,
+            dist.group.WORLD,
+            device=device,
+            num_local_tokens=num_local_tokens,
+            hidden_size=hidden_dim,
+            topk=topk,
+            latent_size=latent_dim,
+        )
+        assert workspace.x_buffer.shape == (num_local_tokens, latent_dim)
+        assert workspace.combine_buffer.shape == (num_local_tokens * topk, latent_dim)
+
+        (
+            x,
+            topk_experts,
+            router_weights,
+            w_shared_gate,
+            w_shared_up,
+            w_shared_down,
+            w_routed_gate,
+            w_routed_up,
+            w_routed_down,
+            w_latent_down,
+            latent_norm_weight,
+            w_latent_up,
+            d_output,
+        ) = generate_latent_inputs(
+            rank,
+            device,
+            num_experts,
+            num_local_experts,
+            topk,
+            num_local_tokens,
+            hidden_dim,
+            latent_dim,
+            intermediate_dim,
+        )
+        latent = functional.MoKLatentWeights(
+            down=w_latent_down, norm_weight=latent_norm_weight, up=w_latent_up, eps=eps)
+        mok_schedule = functional.build_schedule(
+            workspace, config, topk_experts, num_local_experts=num_local_experts)
+
+        output, forward_context, latent_context = functional.forward(
+            config,
+            workspace,
+            mok_schedule,
+            x,
+            router_weights,
+            w_shared_gate,
+            w_shared_up,
+            w_shared_down,
+            w_routed_gate,
+            w_routed_up,
+            w_routed_down,
+            latent,
+        )
+        backward_results = functional.backward(
+            config,
+            workspace,
+            mok_schedule,
+            forward_context,
+            d_output,
+            x,
+            router_weights,
+            w_shared_gate,
+            w_shared_up,
+            w_shared_down,
+            w_routed_gate,
+            w_routed_up,
+            w_routed_down,
+            latent,
+            latent_context,
+        )
+        assert len(backward_results) == 11
+
+        reference = run_latent_reference_bf16(
+            x,
+            topk_experts,
+            router_weights,
+            w_shared_gate,
+            w_shared_up,
+            w_shared_down,
+            w_routed_gate,
+            w_routed_up,
+            w_routed_down,
+            w_latent_down,
+            latent_norm_weight,
+            w_latent_up,
+            eps,
+            d_output,
+        )
+        names = ("output",) + BACKWARD_RESULT_NAMES + (
+            "d_w_latent_down", "d_latent_norm_weight", "d_w_latent_up")
+        actual = (output,) + tuple(backward_results)
+        for name, expected, result in zip(names, reference, actual, strict=True):
+            check_correctness(
+                f"{shape_name}/{name}",
+                expected,
+                result,
+                BF16_TOLERANCE,
+                print_stats=rank == 0,
+            )

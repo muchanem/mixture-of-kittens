@@ -277,17 +277,21 @@ struct globals_bwd {
         const int minibatch_row_blocks = minibatch_size / config::MLP_Mb;
         const int shared_intermediate_dim_col_blocks = hidden_shared.cols() / config::MLP_Nb;
         const int routed_intermediate_dim_col_blocks = hidden_fp8_routed.cols() / config::MLP_Nb;
+        // The shared and routed paths can carry different token widths, so the hidden dimension has to
+        // be read off whichever path a task belongs to. `d_y_shared` is the shared one; `d_x_routed`
+        // is the routed one, and it stays bf16 in both precisions.
         const int hidden_dim_col_blocks = d_y_shared.cols() / config::MLP_Nb;
+        const int routed_dim_col_blocks = d_x_routed.cols() / config::MLP_Nb;
         const int shared_swiglu_bwd_tiles = (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb);
         const int minibatch_swiglu_tiles = (minibatch_size / config::SWIGLU_Mb) * (hidden_fp8_routed.cols() / config::SWIGLU_Nb);
         const int shared_swiglu_bwd_tasks = (shared_swiglu_bwd_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
         const int minibatch_swiglu_bwd_tasks = (minibatch_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
         const int minibatch_swiglu_fwd_tasks = (minibatch_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
         const int shared_tasks = shared_row_blocks * shared_intermediate_dim_col_blocks + shared_swiglu_bwd_tasks + shared_row_blocks * hidden_dim_col_blocks + 3 * shared_intermediate_dim_col_blocks * hidden_dim_col_blocks;
-        const int minibatch_bwd_tasks = minibatch_row_blocks * routed_intermediate_dim_col_blocks + minibatch_swiglu_bwd_tasks + minibatch_row_blocks * hidden_dim_col_blocks;
+        const int minibatch_bwd_tasks = minibatch_row_blocks * routed_intermediate_dim_col_blocks + minibatch_swiglu_bwd_tasks + minibatch_row_blocks * routed_dim_col_blocks;
         const int minibatch_replay_tasks = 2 * minibatch_row_blocks * routed_intermediate_dim_col_blocks + minibatch_swiglu_fwd_tasks;
         const int num_replay_minibatches = (num_macrobatches - 1) * (macrobatch_size / minibatch_size);
-        const int wgrad_tasks = 3 * w_routed_gate.depth() * routed_intermediate_dim_col_blocks * hidden_dim_col_blocks;
+        const int wgrad_tasks = 3 * w_routed_gate.depth() * routed_intermediate_dim_col_blocks * routed_dim_col_blocks;
         return dim3(config::CLUSTER_SIZE * (shared_tasks + num_minibatches * minibatch_bwd_tasks + num_replay_minibatches * minibatch_replay_tasks + num_macrobatches * wgrad_tasks) + num_comm_sms);
     }
 };
@@ -2105,7 +2109,10 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
     const int num_local_experts = g.w_routed_gate.depth();
     const int shared_intermediate_dim_col_blocks = g.hidden_shared.cols() / config::MLP_Nb;
     const int routed_intermediate_dim_col_blocks = g.hidden_fp8_routed.cols() / config::MLP_Nb;
+    // Two token widths: shared tasks block over `d_y_shared`, routed tasks over `d_x_routed`.
     const int hidden_dim_col_blocks = g.d_y_shared.cols() / config::MLP_Nb;
+    const int routed_dim = g.d_x_routed.cols();
+    const int routed_dim_col_blocks = routed_dim / config::MLP_Nb;
 
     int cluster_idx = clusterIdx().x;
     const int cta_rank = cluster_ctarank();
@@ -2122,10 +2129,10 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
     const int minibatch_routed_dgrad_down_tasks = minibatch_routed_row_blocks * routed_intermediate_dim_col_blocks;
     const int minibatch_routed_swiglu_tiles = (g.minibatch_size / config::SWIGLU_Mb) * (g.hidden_fp8_routed.cols() / config::SWIGLU_Nb);
     const int minibatch_routed_swiglu_bwd_tasks = (minibatch_routed_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
-    const int minibatch_routed_dgrad_gate_up_tasks = minibatch_routed_row_blocks * hidden_dim_col_blocks;
+    const int minibatch_routed_dgrad_gate_up_tasks = minibatch_routed_row_blocks * routed_dim_col_blocks;
     const int minibatch_routed_bwd_tasks = minibatch_routed_dgrad_down_tasks + minibatch_routed_swiglu_bwd_tasks + minibatch_routed_dgrad_gate_up_tasks;
 
-    const int wgrad_matrix_tasks = num_local_experts * routed_intermediate_dim_col_blocks * hidden_dim_col_blocks;
+    const int wgrad_matrix_tasks = num_local_experts * routed_intermediate_dim_col_blocks * routed_dim_col_blocks;
     const int wgrad_tasks = 3 * wgrad_matrix_tasks;
 
     const int minibatch_routed_gate_up_tasks = minibatch_routed_row_blocks * routed_intermediate_dim_col_blocks;
@@ -2141,12 +2148,12 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
     auto num_minibatches_of = [&](int macrobatch_idx) { return (min(num_tokens - macrobatch_idx * macrobatch_size, macrobatch_size) + g.minibatch_size - 1) / g.minibatch_size; };
     auto num_dispatch_tasks_of = [&](int macrobatch_idx) {
         const int macrobatch_tokens = min(macrobatch_size, num_tokens - macrobatch_idx * macrobatch_size);
-        const int col_blocks = (g.d_y_shared.cols() + config::DISPATCH_Nb - 1) / config::DISPATCH_Nb;
+        const int col_blocks = (routed_dim + config::DISPATCH_Nb - 1) / config::DISPATCH_Nb;
         return (macrobatch_tokens / config::DISPATCH_Mb) * col_blocks;
     };
     auto num_combine_tasks_of = [&](int macrobatch_idx) {
         const int macrobatch_tokens = min(macrobatch_size, num_tokens - macrobatch_idx * macrobatch_size);
-        const int col_blocks = (g.d_y_shared.cols() + config::COMBINE_Nb - 1) / config::COMBINE_Nb;
+        const int col_blocks = (routed_dim + config::COMBINE_Nb - 1) / config::COMBINE_Nb;
         const int tiles = (macrobatch_tokens / config::COMBINE_Mb) * col_blocks;
         return (tiles + config::COMBINE_PIPE_DEPTH - 1) / config::COMBINE_PIPE_DEPTH;
     };
@@ -2479,7 +2486,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                      d_tt, a_sc_tt, b_sc_tt,
                                                      gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                      num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, 0, task_idx, cta_rank,
-                                                     g.d_y_shared.cols(), 0, routed_d_gate_up_row_block_ready_required_count, 0, macrobatch_idx, smem_base_addr);
+                                                     routed_dim, 0, routed_d_gate_up_row_block_ready_required_count, 0, macrobatch_idx, smem_base_addr);
                 } else if (routed_task_idx < num_routed_tasks + 2 * wgrad_matrix_tasks) {
                     // Wgrad gate: d_w_routed_gate += d_gate_routed^T @ x_routed
                     const int task_idx = routed_task_idx - num_routed_tasks - wgrad_matrix_tasks;
@@ -2490,7 +2497,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                      d_tt, a_sc_tt, b_sc_tt,
                                                      gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                      num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, 0, task_idx, cta_rank,
-                                                     g.d_y_shared.cols(), shared_row_blocks, routed_d_gate_up_row_block_ready_required_count,
+                                                     routed_dim, shared_row_blocks, routed_d_gate_up_row_block_ready_required_count,
                                                      0, macrobatch_idx, smem_base_addr);
                 } else {
                     // Wgrad up: d_w_routed_up += d_up_routed^T @ x_routed
@@ -2502,7 +2509,7 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
                                                      d_tt, a_sc_tt, b_sc_tt,
                                                      gemm_inputs_arrived, gemm_scales_arrived, gemm_inputs_finished, gemm_scales_finished, gemm_outputs_arrived, gemm_outputs_finished, gemm_bitfield,
                                                      num_tokens, macrobatch_size, g.minibatch_size, macrobatch_idx, 0, task_idx, cta_rank,
-                                                     g.d_y_shared.cols(), shared_row_blocks, routed_d_gate_up_row_block_ready_required_count,
+                                                     routed_dim, shared_row_blocks, routed_d_gate_up_row_block_ready_required_count,
                                                      0, macrobatch_idx, smem_base_addr);
                 }
             }

@@ -334,3 +334,49 @@ def _bwd_epilogue_fake(
     d_x_routed_buffer: torch.Tensor,
 ) -> torch.Tensor:  # d_x
     return d_x_shared.new_empty(d_x_shared.shape)
+
+
+@torch.library.register_fake("mok::latent_gemm")
+def _latent_gemm_fake(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    mode: int,
+) -> torch.Tensor:  # out
+    rows = a.shape[1] if mode == 2 else a.shape[0]
+    cols = b.shape[0] if mode == 0 else b.shape[1]
+    return a.new_empty((rows, cols))
+
+
+@torch.library.register_fake("mok::latent_gemm_out")
+def _latent_gemm_out_fake(
+    out: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    mode: int,
+    accumulate: bool,
+) -> None:
+    return None
+
+
+@torch.library.register_fake("mok::latent_rmsnorm_fwd")
+def _latent_rmsnorm_fwd_fake(
+    out: torch.Tensor,
+    p: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:  # rstd
+    return p.new_empty((p.shape[0],), dtype=torch.float32)
+
+
+@torch.library.register_fake("mok::latent_rmsnorm_bwd")
+def _latent_rmsnorm_bwd_fake(
+    d_routed_buffer: torch.Tensor,
+    p: torch.Tensor,
+    rstd: torch.Tensor,
+    norm_weight: torch.Tensor,
+    topk: int,
+) -> tuple[
+    torch.Tensor,  # d_p
+    torch.Tensor,  # d_norm_weight
+]:
+    return p.new_empty(p.shape), p.new_empty((p.shape[1],), dtype=torch.float32)

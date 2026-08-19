@@ -1165,3 +1165,195 @@ def bwd_epilogue(
                          "(num_local_tokens * topk, hidden_size)")
 
     return _C.bwd_epilogue(d_x_shared, d_x_routed_buffer)
+
+
+# LatentMoE projections. `mode` selects the operand form:
+#   0 = ABt: a (M, K), b (N, K)   1 = AB: a (M, K), b (K, N)   2 = AtB: a (K, M), b (K, N)
+LATENT_GEMM_ABT = 0
+LATENT_GEMM_AB = 1
+LATENT_GEMM_ATB = 2
+
+
+def _latent_gemm_shapes(a: torch.Tensor, b: torch.Tensor, mode: int) -> tuple[int, int, int]:
+    """Returns (M, N, K) for a latent GEMM, validating the operands.
+
+    Inputs:
+        a:    bfloat16 2D
+        b:    bfloat16 2D
+        mode: int
+
+    Outputs:
+        shape: (M, N, K)
+    """
+    if mode not in (LATENT_GEMM_ABT, LATENT_GEMM_AB, LATENT_GEMM_ATB):
+        raise ValueError("mode must be 0 (ABt), 1 (AB) or 2 (AtB)")
+    for name, tensor in (("a", a), ("b", b)):
+        if not tensor.is_cuda or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous CUDA bfloat16 tensor")
+        if tensor.ndim != 2:
+            raise ValueError(f"{name} must be 2D")
+    if a.device != b.device:
+        raise ValueError("all tensors must be on the same CUDA device")
+    if mode == LATENT_GEMM_ABT:
+        rows, cols, inner, b_inner = a.shape[0], b.shape[0], a.shape[1], b.shape[1]
+    elif mode == LATENT_GEMM_AB:
+        rows, cols, inner, b_inner = a.shape[0], b.shape[1], a.shape[1], b.shape[0]
+    else:
+        rows, cols, inner, b_inner = a.shape[1], b.shape[1], a.shape[0], b.shape[0]
+    if inner != b_inner:
+        raise ValueError("a and b disagree on the contraction dimension")
+    if rows % 256 != 0 or cols % 256 != 0:
+        raise ValueError("latent GEMM output dimensions must be divisible by 256")
+    if inner % 64 != 0:
+        raise ValueError("latent GEMM contraction dimension must be divisible by 64")
+    return rows, cols, inner
+
+
+@torch.library.custom_op("mok::latent_gemm", mutates_args=())
+def latent_gemm(a: torch.Tensor, b: torch.Tensor, mode: int) -> torch.Tensor:
+    """Runs one BF16 GEMM in the operand form `mode` selects.
+
+    Inputs:
+        a:    bfloat16 [M, K] (ABt, AB) or [K, M] (AtB)
+        b:    bfloat16 [N, K] (ABt) or [K, N] (AB, AtB)
+        mode: int
+
+    Outputs:
+        out: bfloat16 [M, N]
+    """
+    _latent_gemm_shapes(a, b, mode)
+    return _C.latent_gemm(a, b, mode)
+
+
+@torch.library.custom_op("mok::latent_gemm_out", mutates_args=("out",))
+def latent_gemm_out(
+    out: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    mode: int,
+    accumulate: bool,
+) -> None:
+    """Writes (or accumulates) one BF16 GEMM into a caller-owned tensor.
+
+    Inputs:
+        out:        bfloat16 [M, N]
+        a:          bfloat16 [M, K] (ABt, AB) or [K, M] (AtB)
+        b:          bfloat16 [N, K] (ABt) or [K, N] (AB, AtB)
+        mode:       int
+        accumulate: bool
+
+    Outputs:
+        None
+
+    `accumulate` turns the epilogue's TMA store into a reduction, which is how the up-projection
+    lands on top of the shared experts' output and the down-projection's input gradient lands on top
+    of the shared experts' input gradient without a pass of its own. `out` is written by exactly one
+    CTA per element, so the reduction is race-free and order-independent.
+    """
+    rows, cols, _ = _latent_gemm_shapes(a, b, mode)
+    if not out.is_cuda or out.dtype != torch.bfloat16 or not out.is_contiguous():
+        raise ValueError("out must be a contiguous CUDA bfloat16 tensor")
+    if out.ndim != 2 or out.shape[0] != rows or out.shape[1] != cols:
+        raise ValueError("out must have shape (M, N)")
+    if out.device != a.device:
+        raise ValueError("all tensors must be on the same CUDA device")
+
+    _C.latent_gemm_out(out, a, b, mode, accumulate)
+
+
+@torch.library.custom_op("mok::latent_rmsnorm_fwd", mutates_args=("out",))
+def latent_rmsnorm_fwd(
+    out: torch.Tensor,
+    p: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Normalizes the down-projected tokens straight into the caller's buffer.
+
+    Inputs:
+        out:         bfloat16 [num_local_tokens, latent_size]
+        p:           bfloat16 [num_local_tokens, latent_size]
+        norm_weight: float32 [latent_size]
+        eps:         float
+
+    Outputs:
+        rstd: float32 [num_local_tokens]
+
+    `out` is the symmetric buffer the dispatch reads, so normalizing into it removes the staging copy
+    a separate norm would need. `rstd` is saved for the backward pass.
+    """
+    if p.ndim != 2:
+        raise ValueError("p must have shape (num_local_tokens, latent_size)")
+    num_local_tokens, latent_size = p.shape
+    if num_local_tokens < 512 or num_local_tokens % 256 != 0:
+        raise ValueError("num_local_tokens must be at least 512 and divisible by 256")
+    if latent_size <= 0 or latent_size % 256 != 0:
+        raise ValueError("latent_size must be positive and divisible by 256")
+    for name, tensor in (("p", p), ("out", out)):
+        if not tensor.is_cuda or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous CUDA bfloat16 tensor")
+    if tuple(out.shape) != (num_local_tokens, latent_size):
+        raise ValueError("out must have the same shape as p")
+    if (not norm_weight.is_cuda or norm_weight.dtype != torch.float32
+            or not norm_weight.is_contiguous() or norm_weight.ndim != 1
+            or norm_weight.shape[0] != latent_size):
+        raise ValueError("norm_weight must be a contiguous CUDA float32 [latent_size] tensor")
+    if p.device != out.device or p.device != norm_weight.device:
+        raise ValueError("all tensors must be on the same CUDA device")
+    if not eps > 0.0:
+        raise ValueError("eps must be positive")
+
+    return _C.latent_rmsnorm_fwd(out, p, norm_weight, eps)
+
+
+@torch.library.custom_op("mok::latent_rmsnorm_bwd", mutates_args=())
+def latent_rmsnorm_bwd(
+    d_routed_buffer: torch.Tensor,
+    p: torch.Tensor,
+    rstd: torch.Tensor,
+    norm_weight: torch.Tensor,
+    topk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduces the routed gradient rows and backpropagates the latent RMSNorm in one pass.
+
+    Inputs:
+        d_routed_buffer: bfloat16 [num_local_tokens * topk, latent_size]
+        p:               bfloat16 [num_local_tokens, latent_size]
+        rstd:            float32 [num_local_tokens]
+        norm_weight:     float32 [latent_size]
+        topk:            int
+
+    Outputs:
+        d_p:           bfloat16 [num_local_tokens, latent_size]
+        d_norm_weight: float32 [latent_size]
+
+    Summing the top-k rows is what `bwd_epilogue` does for the non-latent path. Here it is the
+    kernel's first step, so the reduced gradient never reaches HBM.
+    """
+    if p.ndim != 2:
+        raise ValueError("p must have shape (num_local_tokens, latent_size)")
+    num_local_tokens, latent_size = p.shape
+    if num_local_tokens < 512 or num_local_tokens % 256 != 0:
+        raise ValueError("num_local_tokens must be at least 512 and divisible by 256")
+    if latent_size <= 0 or latent_size % 256 != 0:
+        raise ValueError("latent_size must be positive and divisible by 256")
+    if not 0 < topk <= 255:
+        raise ValueError("topk must be in [1, 255]")
+    for name, tensor in (("p", p), ("d_routed_buffer", d_routed_buffer)):
+        if not tensor.is_cuda or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous CUDA bfloat16 tensor")
+    if (d_routed_buffer.ndim != 2
+            or d_routed_buffer.shape[0] != num_local_tokens * topk
+            or d_routed_buffer.shape[1] != latent_size):
+        raise ValueError("d_routed_buffer must have shape (num_local_tokens * topk, latent_size)")
+    if (not rstd.is_cuda or rstd.dtype != torch.float32 or not rstd.is_contiguous()
+            or rstd.ndim != 1 or rstd.shape[0] != num_local_tokens):
+        raise ValueError("rstd must be a contiguous CUDA float32 [num_local_tokens] tensor")
+    if (not norm_weight.is_cuda or norm_weight.dtype != torch.float32
+            or not norm_weight.is_contiguous() or norm_weight.ndim != 1
+            or norm_weight.shape[0] != latent_size):
+        raise ValueError("norm_weight must be a contiguous CUDA float32 [latent_size] tensor")
+    if p.device != d_routed_buffer.device or p.device != rstd.device or p.device != norm_weight.device:
+        raise ValueError("all tensors must be on the same CUDA device")
+
+    return _C.latent_rmsnorm_bwd(d_routed_buffer, p, rstd, norm_weight, topk)
