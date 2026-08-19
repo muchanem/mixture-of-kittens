@@ -31,6 +31,7 @@ from .utils import (
     check_correctness,
     generate_inputs,
     generate_topk_experts,
+    latent_norm_row_counts,
     latent_shapes,
     mok_params,
     run_all_gather_top_experts_reference,
@@ -1914,11 +1915,20 @@ def test_latent_rmsnorm(context: tuple[int, int, torch.device]) -> None:
 
     The backward reference differentiates a plain torch RMSNorm with autograd, so this is a real
     gradient check on the kernel rather than a restatement of its own arithmetic.
+
+    The row counts from `latent_norm_row_counts` are here and not in `latent_shapes` because the
+    backward's across-token block loop is the only thing they exercise, and every other latent
+    suite would pay for them. Both of that loop's outputs are checked at every one of them: the
+    `d_weight` the loop accumulates in shared memory, and the `d_p` that depends on the shared
+    `d_out` buffer being resynchronized before it is refilled.
     """
     rank, world_size, device = context
     eps = 1e-6
-    for shape_name, _, hidden_dim, latent_dim, _, _, topk, num_local_tokens in latent_shapes(world_size):
-        del hidden_dim
+    cases = [
+        (shape_name, latent_dim, topk, num_local_tokens)
+        for shape_name, _, _, latent_dim, _, _, topk, num_local_tokens in latent_shapes(world_size)
+    ] + list(latent_norm_row_counts())
+    for shape_name, latent_dim, topk, num_local_tokens in cases:
         generator = torch.Generator(device=device).manual_seed(5678 + rank)
         projected = torch.randn(
             num_local_tokens, latent_dim, generator=generator, device=device, dtype=torch.bfloat16)

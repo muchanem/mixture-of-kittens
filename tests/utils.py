@@ -487,6 +487,39 @@ def latent_shapes(world_size: int) -> tuple[tuple[str, int, int, int, int, int, 
     )
 
 
+def latent_norm_row_counts() -> tuple[tuple[str, int, int, int], ...]:
+    """Row counts for the norm backward on its own, past where `latent_shapes` can go.
+
+    `latent_shapes` is shared with the GEMM and the end-to-end latent suites, so its token counts
+    have to satisfy the GEMM's 256-row tiling and stay small enough for a full MoE forward and
+    backward at every entry. The norm backward carries neither constraint, and it is the one kernel
+    whose behaviour depends on `rows` in a way no width axis stands in for: it launches
+    `min(rows, latent::RMSNORM_BWD_MAX_BLOCKS = 512)` blocks and grid-strides each block over its
+    own tokens, accumulating `d_weight` in shared memory across iterations and reusing a single
+    shared `d_out` buffer between them. At the hero shape (65536 local tokens per rank) that loop
+    runs 128 times per block; at 512 rows or fewer it runs once, and neither the accumulation nor
+    the buffer reuse is executed at all.
+
+    Both entry points -- `ops.latent_rmsnorm_{fwd,bwd}` and the FFI adapter's `validate_shapes` --
+    require the row count to be a multiple of 256, so `rows % 512` is only ever 0 or 256 and the
+    ragged case is always "256 blocks take one extra token". A finer remainder is not reachable and
+    is deliberately not tested. Entries are (name, latent width, top-k, rows):
+
+        768   2 tokens in 256 blocks against 1 in the rest -- the smallest ragged multi-trip case,
+              and the one where a last-iteration-only `d_weight` would still look half right.
+        1792  4 against 3, one trip deeper.
+        2048  exactly 4 per block: every block runs the same trip count, so a broken accumulator
+              cannot hide behind an uneven division.
+        2304  5 against 4, at the widest latent any shape uses.
+    """
+    return (  # (name, latent dim, top-k, num local tokens)
+        ("Latent norm 768 rows", 256, 1, 768),
+        ("Latent norm 1792 rows", 512, 2, 1792),
+        ("Latent norm 2048 rows", 1024, 4, 2048),
+        ("Latent norm 2304 rows", 3072, 6, 2304),
+    )
+
+
 def generate_latent_inputs(
     rank: int,
     device: torch.device,
