@@ -5,6 +5,7 @@ a signature or layout change before twenty minutes of distributed tests do. The 
 of the adapter is covered by `test_ffi_latent.py`, which drives its actual bodies at H != L.
 """
 
+import re
 from pathlib import Path
 
 
@@ -86,6 +87,109 @@ def test_xla_ffi_v2_surface_and_allocator_contract() -> None:
     # d_router and d_latent_norm_gain are the only float32 gradients; the six expert weight
     # gradients and both latent projection gradients stay bf16.
     assert backward_rets.count("Buffer<xla::ffi::F32>") == 2
+
+
+def _signature(adapter: str, declaration: str) -> str:
+    body = adapter[adapter.index(declaration) :]
+    return body[: body.index("\n) {")]
+
+
+def _declared_buffers(signature: str) -> tuple[list[str], list[str]]:
+    """The buffer element types in C++ parameter order, split into args and rets."""
+
+    kinds = re.findall(r"ffi::(ResultBuffer|Buffer)<ffi::(\w+)>", signature)
+    # Ctx -> all Args -> all Rets is this file's declared convention; anything interleaved means
+    # the parameter list and the bind order below cannot be compared position by position.
+    order = [kind for kind, _ in kinds]
+    assert order == sorted(order, key=lambda kind: kind == "ResultBuffer"), order
+    return (
+        [dtype for kind, dtype in kinds if kind == "Buffer"],
+        [dtype for kind, dtype in kinds if kind == "ResultBuffer"],
+    )
+
+
+def test_handler_bind_order_matches_the_cxx_parameter_lists() -> None:
+    """`Ffi::Bind()` is positional and unchecked: a mismatch is a silently misread operand.
+
+    Nothing executes the handlers without XLA, so the bind order is not covered at runtime by
+    anything in either repo. Comparing the ordered element types in the bind chain against the
+    ordered ones in the parameter list is the check that can be made without a GB200: inserting,
+    dropping, or reordering a `.Arg<>`/`.Ret<>` relative to its parameter shows up here as soon as
+    the two sequences differ in dtype -- which they do at every boundary that matters, since the
+    S32 schedule residuals, the F32 router/gain/rstd and the U8 scratch sit between the BF16 runs.
+    """
+    adapter = _adapter()
+    for declaration, binding_start, binding_end in (
+        (
+            "inline ffi::Error forward(",
+            "XLA_FFI_DEFINE_HANDLER_SYMBOL(\n    levanter_mok_bf16_forward",
+            "XLA_FFI_DEFINE_HANDLER_SYMBOL(\n    levanter_mok_bf16_backward",
+        ),
+        (
+            "inline ffi::Error backward(",
+            "XLA_FFI_DEFINE_HANDLER_SYMBOL(\n    levanter_mok_bf16_backward",
+            'extern "C" int64_t levanter_mok_ffi_abi_version',
+        ),
+    ):
+        signature = _signature(adapter, declaration)
+        binding = _section(adapter, binding_start, binding_end)
+        declared_args, declared_rets = _declared_buffers(signature)
+        bound_args = re.findall(r"\.Arg<xla::ffi::Buffer<xla::ffi::(\w+)>>", binding)
+        bound_rets = re.findall(r"\.Ret<xla::ffi::Buffer<xla::ffi::(\w+)>>", binding)
+        assert bound_args == declared_args, (declaration, bound_args, declared_args)
+        assert bound_rets == declared_rets, (declaration, bound_rets, declared_rets)
+
+        # The attributes are positional too, and an int64/float swap is a decode failure on the
+        # first call rather than a wrong number.
+        attribute_tail = signature[signature.rindex("Buffer") :]
+        declared_attrs = re.findall(r"\b(int64_t|float)\s+\w+", attribute_tail)
+        bound_attrs = re.findall(r"\.Attr<(int64_t|float)>", binding)
+        assert bound_attrs == declared_attrs, (declaration, bound_attrs, declared_attrs)
+
+
+def test_latent_axis_convention_lives_in_one_place_the_exec_bodies_also_run() -> None:
+    """The zeroed axis is axis 0 for `latent_down` and axis 1 for `latent_up`, and nowhere else.
+
+    Nothing in either repo executes the XLA handlers -- `test_ffi_latent.py` drives the `_exec`
+    bodies one layer below them, and the handlers' own shape checks used to be the only statement
+    of the disabled-arm orientation. Inverting the pair there would compile, pass all six suites,
+    and then reject every Marin `--latent-dim 0` call on the rack. So the convention now lives in
+    `validate_latent_shapes` / `validate_latent_grad_shapes`, which the handlers AND both `_exec`
+    bodies call: `test_ffi_latent_disabled_bf16` passes real zero-length tensors, so an inverted
+    axis fails at runtime. This test pins the helpers and the fact that nobody bypasses them.
+    """
+    adapter = _adapter()
+    shapes = _section(adapter, "inline void validate_latent_shapes(",
+                      "// The three latent weight gradients")
+    assert "const int64_t latent_axis = enabled ? l : 0;" in shapes
+    assert 'validate_shape(down, {latent_axis, h}, "latent_down");' in shapes
+    assert 'validate_shape(gain, {latent_axis}, "latent_norm_gain");' in shapes
+    assert 'validate_shape(up, {h, latent_axis}, "latent_up");' in shapes
+    assert 'validate_shape(projected, {b, latent_axis}, "latent_projected");' in shapes
+    assert 'validate_shape(rstd, {enabled ? b : 0}, "latent_rstd");' in shapes
+    assert 'validate_shape(combined, {b, latent_axis}, "latent_combined");' in shapes
+
+    grads = _section(adapter, "inline void validate_latent_grad_shapes(",
+                     "inline int count_defined_latent(")
+    assert 'validate_shape(d_down, {latent_axis, h}, "d_latent_down");' in grads
+    assert 'validate_shape(d_up, {h, latent_axis}, "d_latent_up");' in grads
+
+    # One definition plus four call sites: both handlers and both `_exec` bodies.
+    assert adapter.count("validate_latent_shapes(") == 5
+    assert adapter.count("validate_latent_grad_shapes(") == 3
+    # Nobody open-codes a latent shape any more, in either the handler or the `_exec` idiom.
+    for operand in ("latent_down", "latent_norm_gain", "latent_up",
+                    "latent_projected", "latent_rstd", "latent_combined"):
+        assert f"validate_shape({operand}" not in adapter
+        assert f"validate_shape(d_{operand}" not in adapter
+
+    forward = _section(adapter, "inline void forward_exec(", "inline void backward_exec(")
+    backward = _section(adapter, "inline void backward_exec(", "// XLA FFI handlers")
+    for body in (forward, backward):
+        # The XLA handler passes undefined latent tensors on the control arm; the pybind entry
+        # points pass zero-length ones, and that is the branch under test.
+        assert "count_defined_latent({&latent_down" in body
+        assert "validate_latent_shapes(false, b, h, l," in body
 
 
 def test_xla_ffi_scratch_only_zeroes_scheduler_and_megakernel_counters() -> None:

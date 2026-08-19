@@ -1917,7 +1917,7 @@ def test_latent_rmsnorm(context: tuple[int, int, torch.device]) -> None:
     """
     rank, world_size, device = context
     eps = 1e-6
-    for shape_name, _, hidden_dim, latent_dim, _, topk, num_local_tokens in latent_shapes(world_size):
+    for shape_name, _, hidden_dim, latent_dim, _, _, topk, num_local_tokens in latent_shapes(world_size):
         del hidden_dim
         generator = torch.Generator(device=device).manual_seed(5678 + rank)
         projected = torch.randn(
@@ -1956,7 +1956,7 @@ def test_latent_projections_autograd(context: tuple[int, int, torch.device]) -> 
     """
     rank, world_size, device = context
     eps = 1e-6
-    for shape_name, _, hidden_dim, latent_dim, _, topk, num_local_tokens in latent_shapes(world_size):
+    for shape_name, _, hidden_dim, latent_dim, _, _, topk, num_local_tokens in latent_shapes(world_size):
         generator = torch.Generator(device=device).manual_seed(2468 + rank)
         x = torch.randn(num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16)
         w_down = torch.randn(latent_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5

@@ -1265,7 +1265,7 @@ def test_latent_bf16(context: tuple[int, int, torch.device]) -> None:
     eps = 1e-6
     for shape in latent_shapes(world_size):
         (shape_name, num_experts, hidden_dim, latent_dim,
-         intermediate_dim, topk, num_local_tokens) = shape
+         intermediate_dim, shared_intermediate_dim, topk, num_local_tokens) = shape
         assert num_experts % world_size == 0
         num_local_experts = num_experts // world_size
         config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
@@ -1305,6 +1305,7 @@ def test_latent_bf16(context: tuple[int, int, torch.device]) -> None:
             hidden_dim,
             latent_dim,
             intermediate_dim,
+            shared_intermediate_dim,
         )
         latent = functional.MoKLatentWeights(
             down=w_latent_down, norm_weight=latent_norm_weight, up=w_latent_up, eps=eps)

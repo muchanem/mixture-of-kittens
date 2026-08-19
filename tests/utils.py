@@ -464,12 +464,26 @@ def check_correctness(
     assert passed, f"{name} exceeded tolerance: abs error max {abs_error_max:.6e} > {absolute_tolerance:.6e} or relative error {relative_error:.6e} > {relative_tolerance:.6e}"
 
 
-def latent_shapes(world_size: int) -> tuple[tuple[str, int, int, int, int, int, int], ...]:
-    return (  # (name, routed experts, hidden dim, latent dim, intermediate dim, top-k, num local tokens)
-        ("Latent 2048->1024", 2 * world_size, 2048, 1024, 512, 4, 512),
-        ("Latent 6144->3072", 2 * world_size, 6144, 3072, 1024, 6, 512),
-        ("Latent minimum widths", world_size, 512, 256, 256, 1, 512),
-        ("Latent no narrowing", world_size, 1024, 1024, 256, 2, 512),
+def latent_shapes(world_size: int) -> tuple[tuple[str, int, int, int, int, int, int, int], ...]:
+    """Shapes for every latent test, spanning the three width pairs that can be conflated.
+
+    Token widths (H vs L) are the axis the latent work adds, but the intermediate widths are an
+    INDEPENDENT pair the hero shape also splits -- 6144 packed shared against 3072 routed -- and a
+    list that used one number for both would make `is` and `ir` interchangeable everywhere. Both
+    orderings appear below so neither substitution is a no-op.
+
+    `num local tokens` is the third trap: the latent norm backward runs
+    `min(rows, latent::RMSNORM_BWD_MAX_BLOCKS = 512)` blocks and loops each block over its own
+    tokens, so at exactly 512 rows every block runs one iteration and the cross-token `d_weight`
+    accumulation never executes. The last entry is deliberately 1280 -- not a multiple of 512 -- so
+    blocks run a ragged 3 and 2 tokens each.
+    """
+    return (  # (name, routed experts, hidden, latent, routed intermediate, shared intermediate, top-k, local tokens)
+        ("Latent 2048->1024", 2 * world_size, 2048, 1024, 512, 1024, 4, 512),
+        ("Latent 6144->3072", 2 * world_size, 6144, 3072, 1024, 512, 6, 512),
+        ("Latent minimum widths", world_size, 512, 256, 256, 256, 1, 512),
+        ("Latent no narrowing", world_size, 1024, 1024, 256, 512, 2, 512),
+        ("Latent multi-token norm blocks", world_size, 1024, 512, 256, 512, 2, 1280),
     )
 
 
@@ -483,6 +497,7 @@ def generate_latent_inputs(
     hidden_dim: int,
     latent_dim: int,
     intermediate_dim: int,
+    shared_intermediate_dim: int | None = None,
 ) -> tuple[
     torch.Tensor,  # x
     torch.Tensor,  # topk_experts
@@ -498,17 +513,23 @@ def generate_latent_inputs(
     torch.Tensor,  # w_latent_up
     torch.Tensor,  # d_output
 ]:
-    """Generates a LatentMoE problem: shared experts at the hidden width, routed experts at the latent one."""
+    """Generates a LatentMoE problem: shared experts at the hidden width, routed experts at the latent one.
+
+    `intermediate_dim` sizes the ROUTED experts and `shared_intermediate_dim` the shared ones; they
+    default to the same value but the hero shape splits them, and so do most of `latent_shapes`.
+    """
     generator = torch.Generator(device=device).manual_seed(1234 + rank)
+    if shared_intermediate_dim is None:
+        shared_intermediate_dim = intermediate_dim
 
     router_logits = torch.randn(num_local_tokens, num_experts, generator=generator, device=device)
     topk_values, topk_experts = torch.topk(router_logits, topk, dim=1)
     router_weights = torch.softmax(topk_values.float(), dim=-1)
 
     x = torch.randn(num_local_tokens, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16)
-    w_shared_gate = torch.randn(intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
-    w_shared_up = torch.randn(intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
-    w_shared_down = torch.randn(hidden_dim, intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * intermediate_dim**-0.5
+    w_shared_gate = torch.randn(shared_intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    w_shared_up = torch.randn(shared_intermediate_dim, hidden_dim, generator=generator, device=device, dtype=torch.bfloat16) * hidden_dim**-0.5
+    w_shared_down = torch.randn(hidden_dim, shared_intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * shared_intermediate_dim**-0.5
     w_routed_gate = torch.randn(num_local_experts, intermediate_dim, latent_dim, generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
     w_routed_up = torch.randn(num_local_experts, intermediate_dim, latent_dim, generator=generator, device=device, dtype=torch.bfloat16) * latent_dim**-0.5
     w_routed_down = torch.randn(num_local_experts, latent_dim, intermediate_dim, generator=generator, device=device, dtype=torch.bfloat16) * intermediate_dim**-0.5

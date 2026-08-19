@@ -207,7 +207,7 @@ def test_ffi_latent_bf16(context: tuple[int, int, torch.device]) -> None:
     eps = 1e-6
     for shape in latent_shapes(world_size):
         (shape_name, num_experts, hidden_dim, latent_dim,
-         intermediate_dim, topk, num_local_tokens) = shape
+         intermediate_dim, shared_intermediate_dim, topk, num_local_tokens) = shape
         assert num_experts % world_size == 0
         num_local_experts = num_experts // world_size
         config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
@@ -231,7 +231,7 @@ def test_ffi_latent_bf16(context: tuple[int, int, torch.device]) -> None:
          w_routed_gate, w_routed_up, w_routed_down, w_latent_down, latent_norm_weight,
          w_latent_up, d_output) = generate_latent_inputs(
             rank, device, num_experts, num_local_experts, topk, num_local_tokens,
-            hidden_dim, latent_dim, intermediate_dim,
+            hidden_dim, latent_dim, intermediate_dim, shared_intermediate_dim,
         )
 
         actual = _run_ffi_pair(
@@ -277,7 +277,11 @@ def test_ffi_latent_disabled_bf16(context: tuple[int, int, torch.device]) -> Non
     rank, world_size, device = context
     num_experts = 2 * world_size
     num_local_experts = num_experts // world_size
-    hidden_dim, intermediate_dim, topk, num_local_tokens = 1024, 256, 4, 512
+    # The shared and routed intermediate widths differ here too: the adapter re-derives every
+    # readiness-array size from them independently of the megakernel's allocating wrapper, and at
+    # is == ir a swap between the two is byte-identical.
+    hidden_dim, intermediate_dim, shared_intermediate_dim = 1024, 256, 512
+    topk, num_local_tokens = 4, 512
     config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
     workspace = get_workspace(
         config,
@@ -292,7 +296,7 @@ def test_ffi_latent_disabled_bf16(context: tuple[int, int, torch.device]) -> Non
     (x, topk_experts, router_weights, w_shared_gate, w_shared_up, w_shared_down,
      w_routed_gate, w_routed_up, w_routed_down, d_output) = generate_inputs(
         rank, device, num_experts, num_local_experts, topk, num_local_tokens,
-        hidden_dim, intermediate_dim,
+        hidden_dim, intermediate_dim, shared_intermediate_dim,
     )
 
     actual = _run_ffi_pair(

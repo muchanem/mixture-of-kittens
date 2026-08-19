@@ -321,8 +321,11 @@ inline void validate_rank(const ffi::Span<const int64_t> &dims, size_t rank, con
     if (dims.size() != rank) throw std::invalid_argument(std::string(name) + " has an invalid rank");
 }
 
+// Generic over the dimension container on purpose: the XLA handlers hold `ffi::Span`s and the
+// `_exec` bodies hold `at::IntArrayRef`s, and both have to go through the same rules.
+template <typename Dims>
 inline void validate_shape(
-    const ffi::Span<const int64_t> &dims,
+    const Dims &dims,
     std::initializer_list<int64_t> expected,
     const char *name
 ) {
@@ -348,6 +351,49 @@ inline void check_tensor(
     }
     if (tensor.scalar_type() != dtype)
         throw std::invalid_argument(std::string(name) + " has an invalid dtype");
+}
+
+// The latent axis is the zeroed one when the projection is disabled, and it lands in a DIFFERENT
+// position in each operand: axis 0 for `latent_down`, axis 1 for `latent_up`. These two functions
+// are the ONLY place either convention is written down. Both XLA handlers and both `_exec` bodies
+// validate through them, and `test_ffi_latent_disabled_bf16` hands the `_exec` bodies real
+// zero-length tensors, so inverting an axis here fails a test instead of rejecting every Marin
+// `--latent-dim 0` call on the rack.
+template <typename Dims>
+inline void validate_latent_shapes(
+    bool enabled, int64_t b, int64_t h, int64_t l,
+    const Dims &down, const Dims &gain, const Dims &up,
+    const Dims &projected, const Dims &rstd, const Dims &combined
+) {
+    const int64_t latent_axis = enabled ? l : 0;
+    validate_shape(down, {latent_axis, h}, "latent_down");
+    validate_shape(gain, {latent_axis}, "latent_norm_gain");
+    validate_shape(up, {h, latent_axis}, "latent_up");
+    validate_shape(projected, {b, latent_axis}, "latent_projected");
+    validate_shape(rstd, {enabled ? b : 0}, "latent_rstd");
+    validate_shape(combined, {b, latent_axis}, "latent_combined");
+}
+
+// The three latent weight gradients mirror their primals, zeroed axis included.
+template <typename Dims>
+inline void validate_latent_grad_shapes(
+    bool enabled, int64_t h, int64_t l,
+    const Dims &d_down, const Dims &d_gain, const Dims &d_up
+) {
+    const int64_t latent_axis = enabled ? l : 0;
+    validate_shape(d_down, {latent_axis, h}, "d_latent_down");
+    validate_shape(d_gain, {latent_axis}, "d_latent_norm_gain");
+    validate_shape(d_up, {h, latent_axis}, "d_latent_up");
+}
+
+// Latent tensors are either all supplied (the pybind test entry points pass real zero-length ones
+// when the projection is off) or all undefined (what the XLA handlers pass in that case).
+inline int count_defined_latent(std::initializer_list<const at::Tensor *> tensors) {
+    int defined = 0;
+    for (const at::Tensor *tensor : tensors) defined += tensor->defined() ? 1 : 0;
+    if (defined != 0 && defined != static_cast<int>(tensors.size()))
+        throw std::invalid_argument("latent tensors must be either all supplied or all undefined");
+    return defined;
 }
 
 // The three pairs of widths this kernel juggles are (H vs L) token widths, (is vs ir) intermediate
@@ -561,6 +607,14 @@ inline void forward_exec(
         check_tensor(latent_rstd, {b}, at::kFloat, "latent_rstd");
         check_tensor(latent_combined, {b, l}, bf16, "latent_combined");
         if (!(latent_norm_eps > 0.0)) throw std::invalid_argument("latent_norm_eps must be positive");
+    } else if (count_defined_latent({&latent_down, &latent_norm_gain, &latent_up, &latent_projected,
+                                     &latent_rstd, &latent_combined}) != 0) {
+        // The XLA handler leaves these undefined on the control arm, but the test entry points pass
+        // the zero-length tensors Marin passes, so this is where the disabled axis convention the
+        // handlers enforce actually gets executed.
+        validate_latent_shapes(false, b, h, l, latent_down.sizes(), latent_norm_gain.sizes(),
+                               latent_up.sizes(), latent_projected.sizes(), latent_rstd.sizes(),
+                               latent_combined.sizes());
     }
     if (!scratch.defined() || scratch.dim() != 1 || scratch.scalar_type() != at::kByte)
         throw std::invalid_argument("scratch must be a 1D uint8 buffer");
@@ -772,6 +826,14 @@ inline void backward_exec(
         check_tensor(d_latent_norm_gain, {l}, at::kFloat, "d_latent_norm_gain");
         check_tensor(d_latent_up, {h, l}, bf16, "d_latent_up");
         if (!(latent_norm_eps > 0.0)) throw std::invalid_argument("latent_norm_eps must be positive");
+    } else if (count_defined_latent({&latent_down, &latent_norm_gain, &latent_up, &latent_projected,
+                                     &latent_rstd, &latent_combined, &d_latent_down,
+                                     &d_latent_norm_gain, &d_latent_up}) != 0) {
+        validate_latent_shapes(false, b, h, l, latent_down.sizes(), latent_norm_gain.sizes(),
+                               latent_up.sizes(), latent_projected.sizes(), latent_rstd.sizes(),
+                               latent_combined.sizes());
+        validate_latent_grad_shapes(false, h, l, d_latent_down.sizes(),
+                                    d_latent_norm_gain.sizes(), d_latent_up.sizes());
     }
     if (!scratch.defined() || scratch.dim() != 1 || scratch.scalar_type() != at::kByte)
         throw std::invalid_argument("scratch must be a 1D uint8 buffer");
@@ -983,13 +1045,11 @@ inline ffi::Error forward(
         validate_shape(schedule_peer_token_idx_buffer->dimensions(), {capacity}, "schedule_peer_token_idx");
         validate_shape(num_tokens_buffer->dimensions(), {1}, "num_tokens");
         validate_shape(tokens_per_expert_buffer->dimensions(), {e}, "tokens_per_expert");
-        // The latent axis is the zeroed one, which is axis 0 for `down` and axis 1 for `up`.
-        validate_shape(latent_down_buffer.dimensions(), {latent_size != 0 ? l : 0, h}, "latent_down");
-        validate_shape(latent_norm_gain_buffer.dimensions(), {latent_size != 0 ? l : 0}, "latent_norm_gain");
-        validate_shape(latent_up_buffer.dimensions(), {h, latent_size != 0 ? l : 0}, "latent_up");
-        validate_shape(latent_projected_buffer->dimensions(), {b, latent_size != 0 ? l : 0}, "latent_projected");
-        validate_shape(latent_rstd_buffer->dimensions(), {latent_size != 0 ? b : 0}, "latent_rstd");
-        validate_shape(latent_combined_buffer->dimensions(), {b, latent_size != 0 ? l : 0}, "latent_combined");
+        validate_latent_shapes(
+            latent_size != 0, b, h, l,
+            latent_down_buffer.dimensions(), latent_norm_gain_buffer.dimensions(),
+            latent_up_buffer.dimensions(), latent_projected_buffer->dimensions(),
+            latent_rstd_buffer->dimensions(), latent_combined_buffer->dimensions());
 
         c10::cuda::CUDAGuard device_guard(ws->device_ordinal);
         const auto bf16 = at::kBFloat16;
@@ -1134,16 +1194,15 @@ inline ffi::Error backward(
         validate_shape(d_routed_gate_buffer->dimensions(), {e, ir, l}, "d_routed_gate");
         validate_shape(d_routed_up_buffer->dimensions(), {e, ir, l}, "d_routed_up");
         validate_shape(d_routed_down_buffer->dimensions(), {e, l, ir}, "d_routed_down");
-        const int64_t latent_axis = latent_size != 0 ? l : 0;
-        validate_shape(latent_down_buffer.dimensions(), {latent_axis, h}, "latent_down");
-        validate_shape(latent_norm_gain_buffer.dimensions(), {latent_axis}, "latent_norm_gain");
-        validate_shape(latent_up_buffer.dimensions(), {h, latent_axis}, "latent_up");
-        validate_shape(latent_projected_buffer.dimensions(), {b, latent_axis}, "latent_projected");
-        validate_shape(latent_rstd_buffer.dimensions(), {latent_size != 0 ? b : 0}, "latent_rstd");
-        validate_shape(latent_combined_buffer.dimensions(), {b, latent_axis}, "latent_combined");
-        validate_shape(d_latent_down_buffer->dimensions(), {latent_axis, h}, "d_latent_down");
-        validate_shape(d_latent_norm_gain_buffer->dimensions(), {latent_axis}, "d_latent_norm_gain");
-        validate_shape(d_latent_up_buffer->dimensions(), {h, latent_axis}, "d_latent_up");
+        validate_latent_shapes(
+            latent_size != 0, b, h, l,
+            latent_down_buffer.dimensions(), latent_norm_gain_buffer.dimensions(),
+            latent_up_buffer.dimensions(), latent_projected_buffer.dimensions(),
+            latent_rstd_buffer.dimensions(), latent_combined_buffer.dimensions());
+        validate_latent_grad_shapes(
+            latent_size != 0, h, l,
+            d_latent_down_buffer->dimensions(), d_latent_norm_gain_buffer->dimensions(),
+            d_latent_up_buffer->dimensions());
 
         c10::cuda::CUDAGuard device_guard(ws->device_ordinal);
         const auto bf16 = at::kBFloat16;
